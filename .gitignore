@@ -1,0 +1,17 @@
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+data/
+.claude-flow/
+ruvector.db
+dist/
+deploy/.env
+deploy/data/
+# 自己的 AWS 部署目標（instance、bucket、網域），依 remote.env.example 建立
+deploy/remote.env
+
+# 全域 gitignore 排除了這兩個，本專案需要追蹤
+!README.md
+!deploy/docker-compose.yml
+.keys/

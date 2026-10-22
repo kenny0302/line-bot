@@ -1,0 +1,36 @@
+# 角色庫
+
+```
+content/
+  characters/<角色id>.yaml   一個檔案一個角色
+  characters/<圖檔>           頭像（任意尺寸 png/jpg，載入時自動裁成 256px 正方形 PNG）
+  scenarios/<劇本id>.yaml    多角色劇本（選填）
+```
+
+- 角色有 `opening` 就會自動出現在 `/list`，可單獨 `/play`。
+- 多個角色同台用 `scenarios/`，`cast` 填角色 id。
+- 修改後重啟 bot 生效（VM 上：`cd /opt/line-bot/deploy && sudo docker compose restart bot`）。
+- 已開始的故事會保存當時的角色卡快照，修改角色卡只影響之後 `/play` 的新故事。
+
+## 角色欄位
+
+| 欄位 | 必填 | 說明 |
+|---|---|---|
+| `name` | ✓ | 顯示名稱（Discord 上最多顯示 80 字） |
+| `intro` | | 簡介，`/list`、`/cast` 給玩家看 |
+| `gender` | | 性別 |
+| `avatar` | | 頭像檔名（相對於此 yaml） |
+| `description` | ✓ | 角色設定全文，**逐字**放進提示詞，AI 必須遵守。寫法自由，可用 `[Character Description]`、`[Speech Pattern & Habits]`、`[Likes]` 等段落；「玩家」「User」指使用者 |
+| `examples` | | 範例回覆（列表），讓 AI 掌握語氣與格式，不會照抄 |
+| `opening` | | 開場白，這個角色說的第一段話；動作寫在（）裡、對白用「」 |
+
+## 劇本欄位
+
+| 欄位 | 必填 | 說明 |
+|---|---|---|
+| `title` | ✓ | 劇本名稱 |
+| `cast` | ✓ | 角色 id 列表 |
+| `intro` | | 簡介 |
+| `world` | | 世界觀與舞台 |
+| `user_role` | | 玩家扮演的身分 |
+| `opening` | | 劇本格式開場，每段 `[角色名]` 或 `[旁白]` 開頭；省略則用第一個角色的開場白 |

@@ -1,0 +1,81 @@
+from concurrent.futures import Future
+
+import pytest
+
+from line_bot.bot import Bot
+from line_bot.content import Character, Scenario
+from line_bot.memory import NullMemory
+from line_bot.store import StoryStore
+from line_bot.story import Beat
+
+REPLY = "[旁白] 夜深了。\n[久遠] （抬頭）「學弟。」\n[凜] 「哼。」\n[久遠] 「呼呼呼。」"
+
+
+class StreamLLM:
+    def __init__(self, fail_after=None):
+        self.fail_after = fail_after
+
+    def chat(self, system, history):
+        return REPLY
+
+    def stream(self, system, history):
+        for i in range(0, len(REPLY), 3):  # 三個字一塊，模擬串流
+            if self.fail_after is not None and i >= self.fail_after:
+                raise RuntimeError("connection reset")
+            yield REPLY[i : i + 3]
+
+
+class SyncExecutor:
+    def submit(self, fn, *args):
+        fn(*args)
+        f = Future()
+        f.set_result(None)
+        return f
+
+
+def make(tmp_path, llm=None):
+    sc = Scenario("s", "測試", "", [Character("k", "久遠", description="x"), Character("r", "凜", description="y")], opening="[久遠] 開場")
+    b = Bot(llm or StreamLLM(), StoryStore(tmp_path / "s.db"), NullMemory(), SyncExecutor())
+    b.library.scenarios.append(sc)
+    b.respond("/play s", "c")
+    return b
+
+
+def run(b, text="嗨"):
+    emitted: list[list[Beat]] = []
+    rest = b.respond(text, "c", emit=emitted.append)
+    return emitted, rest
+
+
+def test_stream_sends_each_beat_as_soon_as_it_is_complete(tmp_path):
+    emitted, rest = run(make(tmp_path))
+    assert emitted == [[Beat("旁白", "夜深了。")], [Beat("久遠", "（抬頭）「學弟。」")], [Beat("凜", "「哼。」")]]
+    assert rest == [Beat("久遠", "「呼呼呼。」")]
+
+
+
+
+def test_stream_saves_full_reply(tmp_path):
+    b = make(tmp_path)
+    run(b)
+    s = b.stories.active("c")
+    assert [m.text for _, m in b.stories.unsummarized(s, 10)][-2:] == ["嗨", REPLY]
+
+
+def test_interrupted_stream_is_not_saved(tmp_path):
+    b = make(tmp_path, StreamLLM(fail_after=20))
+    emitted, rest = run(b)
+    assert emitted  # 已經送出部分段落
+    assert "回覆中斷" in rest[0].text
+    s = b.stories.active("c")
+    assert [m.text for _, m in b.stories.unsummarized(s, 10)] == ["[久遠] 開場"]
+
+
+def test_failure_before_any_beat_is_a_normal_error(tmp_path):
+    emitted, rest = run(make(tmp_path, StreamLLM(fail_after=0)))
+    assert emitted == [] and "暫時無法回應" in rest[0].text
+
+
+def test_without_emit_returns_everything_at_once(tmp_path):
+    b = make(tmp_path)
+    assert len(b.respond("嗨", "c")) == 4

@@ -1,0 +1,54 @@
+"""與模型廠商無關的對話介面；換模型只需新增 Provider 實作並在 create 註冊。"""
+
+from dataclasses import dataclass
+from typing import Any, Iterator, Literal, Protocol, Sequence
+
+
+@dataclass(frozen=True)
+class Message:
+    role: Literal["user", "assistant"]
+    text: str
+
+
+class Refused(Exception):
+    """模型以安全理由拒答。"""
+
+
+class Provider(Protocol):
+    def chat(self, system: str, history: Sequence[Message]) -> str: ...
+
+    def stream(self, system: str, history: Sequence[Message]) -> Iterator[str]:
+        """逐段產生回覆文字。"""
+        ...
+
+    def structured(self, system: str, prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
+        """回傳符合 JSON schema 的物件。"""
+        ...
+
+
+def create(
+    provider: str,
+    model: str | None = None,
+    api_key: str | None = None,
+    effort: str | None = None,
+    *,
+    base_url: str | None = None,
+    max_context: int | None = None,
+    thinking: bool = False,
+    max_parallel: int | None = None,
+) -> Provider:
+    match provider:
+        case "claude":
+            from .claude import Claude
+
+            return Claude(model=model, api_key=api_key, effort=effort)
+        case "openai_compat":
+            from .openai_compat import Limiter, OpenAICompat
+
+            if not (base_url and api_key and model):
+                raise ValueError("openai_compat 需要 LLM_BASE_URL、LLM_API_KEY、LLM_MODEL")
+            return OpenAICompat(
+                base_url, api_key, model, max_context=max_context, thinking=thinking, limiter=Limiter(max_parallel)
+            )
+        case _:
+            raise ValueError(f"unknown LLM provider: {provider!r}")

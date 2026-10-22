@@ -1,0 +1,9 @@
+[Unit]
+Description=line-bot daily backup (04:00 JST)
+
+[Timer]
+OnCalendar=*-*-* 19:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

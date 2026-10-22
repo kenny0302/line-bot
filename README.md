@@ -1,0 +1,136 @@
+# line-bot
+
+Discord 沈浸式小說 bot。AI 擔任導演與旁白、同時扮演多位 NPC，與使用者共寫互動小說；角色與劇情永久保存。
+
+（專案與套件名稱 `line-bot` / `line_bot` 沿用最初的 LINE 版本，目前只支援 Discord。）
+
+## 指令
+
+| 指令 | 說明 |
+|---|---|
+| `/list` | 劇本列表（角色庫中的作者角色卡與多人劇本） |
+| `/play 編號` | 開始劇本 |
+| `/new 構想` | 開新故事，AI 依構想生成世界觀、NPC 陣容與開場，可描述多位角色 |
+| `/addnpc 構想` | 在目前故事加入新 NPC |
+| `/cast` | 角色陣容（不顯示秘密） |
+| `/continue` | 玩家暫不行動，讓 NPC 之間互動推進劇情 |
+| `/recap` | 前情提要 |
+| `/memory` | 這個故事記住的事 |
+| `/stories`、`/switch 編號` | 列出 / 切換故事 |
+| `/avatar 角色 圖片` | 替目前故事的角色換頭像（也可傳圖並打 `/avatar 角色名`） |
+| `/name 名字` | 你在這個頻道故事裡的名字（預設是 Discord 顯示名稱；`/name 重設` 改回） |
+| `/me` | 你的 Discord 名稱與 ID |
+| 其他文字 | 你在故事中的行動或對白；`@角色名 …` 對特定角色說話；`（OOC: …）` 場外對話 |
+
+## Discord
+
+- 每個頻道（或討論串）是一個故事空間，可有多個故事、用 `/switch` 切換。
+- NPC 透過頻道 webhook 以自己的名字與頭像發言；系統訊息由 bot 發。私訊沒有 webhook，改以粗體名字標示說話者。
+- 串流生成，每段（角色換人）寫好就送出，生成期間顯示「正在輸入」。
+- 玩家訊息會加上署名（`名字：內容`）再交給 AI 與存檔，NPC 能用名字稱呼玩家、在多人頻道分辨誰在說話；角色卡指定的稱呼方式優先。
+- 斜線指令以伺服器為單位同步，bot 加入伺服器後立即可用。
+- Developer Portal 需開啟 **Message Content Intent**（沒開時每 60 秒重試，開了自動連上）。
+- 邀請權限：View Channels、Send Messages、Send Messages in Threads、Embed Links、Read Message History、Manage Webhooks（`permissions=275414862848`，scope `bot applications.commands`）。
+
+## 角色庫
+
+作者撰寫的角色卡放在 `content/`（格式見 [content/README.md](content/README.md)）。角色設定全文**逐字**放進提示詞並列為最高準則，範例對話用來對齊語氣。
+
+頭像（依優先順序）：`/avatar` 為單一故事上傳的圖 → 角色卡的 `avatar` → 依名字自動產生的圖案頭像。一律轉成 256px 正方形 PNG，由 `GET /avatars/<檔名>` 提供（需 https 的 `PUBLIC_URL`，部署時自動用 `https://$DOMAIN`）。
+
+## 多角色
+
+- 一次 LLM 呼叫由「導演」同時演出所有 NPC 與旁白，NPC 之間可以對話、合作、爭執，彼此影響的劇情自然一致。
+- 每個 NPC 有性格、目標、與其他角色的關係，以及**秘密**；導演看得到全部，但被要求維持資訊不對稱。`/cast` 不顯示秘密。
+- LLM 以劇本格式輸出（`[旁白] …`、`[角色名] （動作）「對白」`），bot 拆段後各自以該角色身分發言。
+
+## 記憶設計
+
+每輪送給 LLM 的內容：
+
+```
+system:   導演規則 + 設定（世界觀 + NPC 陣容）+ 前情提要
+messages: 尚未摘要的近期原文 ... + [相關記憶 + 最新訊息]
+```
+
+| 層 | 內容 | 儲存 |
+|---|---|---|
+| 設定 | 世界觀、玩家身分、NPC 陣容 | SQLite `data/story.db` |
+| 完整對話 | 每一則原文，永不刪除 | SQLite `data/story.db` |
+| 近期原文 | 最近 `CHAT_HISTORY_TURNS`～2 倍輪；`LLM_MAX_CONTEXT` 有限時依字數裁剪 | 由對話表讀出 |
+| 前情提要 | 原文超過門檻時，背景把較舊部分壓縮進摘要 | SQLite |
+| 劇情記憶 | mem0 抽取事件、關係、承諾、伏筆、新人物地點；回覆前語意搜尋最相關 8 筆 | qdrant `data/qdrant`（fastembed 本機 embedding） |
+
+- 相關記憶附在最新訊息而非 system，前面的歷史保持不變，可吃 prompt cache。
+- mem0 以 `user_id=頻道`、`run_id=故事` 劃分，故事之間互不干擾。
+- 記憶抽取與摘要在單一背景 worker 依序執行；`MEMORY_DELAY_SECONDS>0` 時等頻道閒置才整理（服務商並行數少時避免搶名額）。
+- `data/` 就是全部的故事與記憶，請定期備份。
+
+## 設定
+
+複製 `.env.example` 為 `.env` 並填值：`DISCORD_BOT_TOKEN`，以及 LLM 設定（Claude：`ANTHROPIC_API_KEY`；OpenAI 相容服務：見下方「換模型」）。
+
+## 開發
+
+```sh
+uv sync
+uv run pytest
+uv run line-bot            # 讀 .env，連上 Discord，HTTP 聽 PORT（預設 8080，提供頭像與 /healthz）
+```
+
+首次啟動會下載 embedding 模型（約 220MB）。本機測試頭像需要 https，可用 `cloudflared tunnel --protocol http2 --url http://localhost:8080` 並設 `PUBLIC_URL`。
+
+## 換模型
+
+`src/line_bot/llm/__init__.py` 定義 `Provider`（`chat`、`stream`、`structured`）。內建：
+
+- `claude`（預設 `claude-opus-5-5`，`LLM_EFFORT` 預設 `medium`）
+- `openai_compat`：ArliAI、OpenRouter、NovelAI、vLLM 等，設 `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`；`LLM_MAX_CONTEXT` 有限時自動裁剪歷史；`LLM_MAX_PARALLEL` 限制並行請求（主對話與 mem0 共用、超限自動重試）；推理模型預設關閉思考（`LLM_THINKING`）；簡體字自動轉繁體。
+
+主對話、記憶抽取、前情提要走同一家服務商（避免另一家的內容政策擋掉對話紀錄）；記憶抽取可用 `MEMORY_LLM_MODEL` 改用較便宜的模型。
+
+## 部署到雲端 VM
+
+任何雲的 Linux VM 皆可（Ubuntu / Debian / Amazon Linux 2023），建議 ≥ 2 vCPU / 2 GB RAM / 20 GB 磁碟（例如 AWS t4g.small，arm64；bot 常駐約 700MB，記憶體 < 3GB 時 install.sh 會自動建 2GB swap）。防火牆開放 **TCP 80、443**（Caddy 申請憑證、Discord 取頭像）。
+
+`deploy/install.sh` 會：安裝 Docker + compose plugin → 同步程式到 `/opt/line-bot`（保留 `deploy/.env` 與 `deploy/data`）→ `DOMAIN` 未設定時使用 `<公網IP>.sslip.io` → `docker compose up -d --build` 並等健康檢查。第一次執行會建立 `/opt/line-bot/deploy/.env` 範本後停止，填好再執行一次。
+
+### AWS 部署範例（不開 SSH）
+
+一台 t4g.small（arm64）EC2，Security Group 只開 80/443，管理一律走 SSM：instance role 掛 `AmazonSSMManagedInstanceCore`，再加一條只允許 `s3:PutObject` 到備份前綴的 inline policy。目標設定複製 `deploy/remote.env.example` 為 `deploy/remote.env` 填入（已 gitignore）；S3 bucket 建議設 lifecycle：`bundles/` 7 天、`env/` 1 天、`backups/` 90 天。
+
+```sh
+./deploy/remote-deploy.sh      # 打包 → S3 → presigned URL → SSM 在機器上執行 install.sh
+./deploy/push-env.sh           # 把本機 .env 更新到伺服器（S3 暫存 5 分鐘、寫入後即刪除）並重啟 bot
+aws ssm start-session --profile "$AWS_PROFILE" --region "$AWS_REGION" --target "$INSTANCE_ID"   # 互動登入
+```
+
+| 項目 | 說明 |
+|---|---|
+| 服務 | `bot`（Discord 連線 + FastAPI，只在 compose 內網）+ `caddy`（80/443，只轉發 `/avatars/*`、`/healthz`） |
+| 資料 | `/opt/line-bot/deploy/data`（SQLite + qdrant），容器以 uid 10001 執行 |
+| 模型 | embedding 模型在 build 時打包進 image，啟動不需下載 |
+| 備份 | `line-bot-backup.timer` 每天 04:00 JST 執行 `backup.sh`：`data/` 打包到 `/var/backups/line-bot`（保留 14 天）並上傳 `BACKUP_S3`（`deploy/remote.env`，bucket `backups/` 保留 90 天；會停 bot 數秒）。手動：`sudo systemctl start line-bot-backup` |
+| 日誌 | `cd /opt/line-bot/deploy && sudo docker compose logs -f bot` |
+
+bot 必須是單一 process（Discord 連線、qdrant 本機模式與 SQLite 鎖都在程序內），不要水平擴充。
+
+## 結構
+
+```
+src/line_bot/
+  app.py               FastAPI：GET /avatars、GET /healthz；lifespan 啟動 Discord
+  discord_channel.py   Discord 串接（webhook 扮演 NPC、斜線指令、/avatar）
+  bot.py               指令、對話流程、串流拆段、背景記憶與摘要
+  story.py             陣容 schema、劇本格式解析、導演 / 摘要 / 記憶抽取提示詞
+  store.py             SQLite：故事、角色卡、完整對話、前情提要
+  content.py           角色庫 / 劇本載入
+  avatars.py           頭像轉檔、自動圖案頭像
+  config.py            環境變數
+  llm/                 Provider 介面 + Claude / OpenAI 相容實作
+  memory/              mem0 長期劇情記憶
+content/               角色卡與劇本（YAML）
+deploy/                docker-compose、Caddyfile、install / bundle / backup / remote-deploy / push-env
+Dockerfile
+tests/
+```

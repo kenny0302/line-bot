@@ -1,0 +1,15 @@
+.venv
+.git
+.env
+data
+dist
+tests
+.pytest_cache
+__pycache__
+.claude-flow
+ruvector.db
+deploy
+dist
+**/.claude-flow
+**/ruvector.db
+**/__pycache__

@@ -1,0 +1,12 @@
+{$DOMAIN} {
+	encode gzip
+	handle /avatars/* {
+		reverse_proxy bot:8080
+	}
+	handle /healthz {
+		reverse_proxy bot:8080
+	}
+	handle {
+		respond 404
+	}
+}
