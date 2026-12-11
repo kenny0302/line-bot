@@ -74,16 +74,21 @@ def create_app(settings: Settings | None = None, bot: Bot | None = None) -> Fast
         )
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        # Discord 主動連線到 gateway，與 FastAPI 共用同一個 event loop；FastAPI 只負責提供頭像與健康檢查
-        discord_channel = task = None
+        # Discord（gateway）與 Telegram（long polling）都是主動連出去，與 FastAPI 共用同一個 event loop；
+        # FastAPI 只負責提供頭像與健康檢查
+        channels = []
         if s.discord_token:
             from .discord_channel import DiscordChannel
 
-            discord_channel = DiscordChannel(bot, s.discord_token)
-            task = asyncio.create_task(discord_channel.start())
+            channels.append(DiscordChannel(bot, s.discord_token))
+        if s.telegram_token:
+            from .telegram_channel import TelegramChannel
+
+            channels.append(TelegramChannel(bot, s.telegram_token, allowed_users=s.telegram_allowed_users))
+        tasks = [asyncio.create_task(channel.start()) for channel in channels]
         yield
-        if discord_channel:
-            await discord_channel.close()
+        for channel, task in zip(channels, tasks):
+            await channel.close()
             task.cancel()
 
     app = FastAPI(lifespan=lifespan)

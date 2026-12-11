@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.14'",
@@ -923,6 +923,7 @@ dependencies = [
     { name = "discord-py" },
     { name = "fastapi" },
     { name = "fastembed" },
+    { name = "httpx" },
     { name = "mem0ai" },
     { name = "opencc-python-reimplemented" },
     { name = "pillow" },
@@ -933,7 +934,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "httpx" },
     { name = "pytest" },
 ]
 
@@ -943,6 +943,7 @@ requires-dist = [
     { name = "discord-py", specifier = ">=2.4" },
     { name = "fastapi", specifier = ">=0.142" },
     { name = "fastembed", specifier = ">=0.8.1" },
+    { name = "httpx", specifier = ">=0.28.1" },
     { name = "mem0ai", specifier = ">=2.2" },
     { name = "opencc-python-reimplemented", specifier = ">=0.1.7" },
     { name = "pillow", specifier = ">=12.3.0" },
@@ -952,10 +953,7 @@ requires-dist = [
 ]
 
 [package.metadata.requires-dev]
-dev = [
-    { name = "httpx", specifier = ">=0.28.1" },
-    { name = "pytest", specifier = ">=9.1.1" },
-]
+dev = [{ name = "pytest", specifier = ">=9.1.1" }]
 
 [[package]]
 name = "loguru"

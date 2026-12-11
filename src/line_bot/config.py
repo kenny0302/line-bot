@@ -22,17 +22,26 @@ class Settings:
     llm_max_parallel: int | None = None
     memory_delay: float = 0
     discord_token: str | None = None
+    telegram_token: str | None = None
+    telegram_allowed_users: frozenset[int] = frozenset()
 
     @classmethod
     def from_env(cls) -> "Settings":
+        try:
+            allowed = frozenset(int(v) for v in os.getenv("TELEGRAM_ALLOWED_USERS", "").split(",") if v.strip())
+        except ValueError:
+            raise RuntimeError("TELEGRAM_ALLOWED_USERS 必須是以逗號分隔的 Telegram 使用者 ID（數字，可用 /me 查）") from None
         discord_token = os.getenv("DISCORD_BOT_TOKEN") or None
-        if not discord_token:
-            raise RuntimeError("需要 DISCORD_BOT_TOKEN")
+        telegram_token = os.getenv("TELEGRAM_BOT_TOKEN") or None
+        if not discord_token and not telegram_token:
+            raise RuntimeError("需要 DISCORD_BOT_TOKEN 或 TELEGRAM_BOT_TOKEN（至少一個）")
         turns = int(os.getenv("CHAT_HISTORY_TURNS", "10"))
         if turns < 1:
             raise RuntimeError("CHAT_HISTORY_TURNS 必須為正整數")
         return cls(
             discord_token=discord_token,
+            telegram_token=telegram_token,
+            telegram_allowed_users=allowed,
             llm_provider=os.getenv("LLM_PROVIDER", "claude"),
             llm_model=os.getenv("LLM_MODEL") or None,
             llm_api_key=os.getenv("LLM_API_KEY") or None,

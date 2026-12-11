@@ -28,9 +28,25 @@ HELP_TEXT = """沈浸式小說指令：
 /memory - 故事記住的事
 /stories - 所有故事
 /switch 編號 - 切換故事
-/avatar 角色名（附圖片）- 換角色頭像
-/name 名字 - 設定你在這個頻道故事裡的名字（/name 重設 改回 Discord 名稱）
+/avatar 角色名（附圖片）- 換角色頭像（僅 Discord）
+/name 名字 - 設定你在這個頻道故事裡的名字（/name 重設 改回原本的顯示名稱）
 直接打字就是你在故事中的行動或對白；「@角色名 …」對特定角色說話；「（OOC: …）」跟作者場外對話。"""
+
+# 各平台註冊的指令：名稱 → （說明、參數名稱）；都對應到同名的文字指令
+COMMANDS: dict[str, tuple[str, str | None]] = {
+    "list": ("劇本列表", None),
+    "play": ("開始劇本", "編號"),
+    "new": ("讓 AI 依構想開新故事", "構想"),
+    "addnpc": ("在目前故事加入新角色", "構想"),
+    "cast": ("角色陣容", None),
+    "continue": ("你暫不行動，讓角色們推進劇情", None),
+    "recap": ("前情提要", None),
+    "memory": ("故事記住的事", None),
+    "stories": ("這個頻道的所有故事", None),
+    "switch": ("切換故事", "編號"),
+    "name": ("設定你在這個頻道故事裡的名字（重設：改回原本的顯示名稱）", "名字"),
+    "help": ("指令說明", None),
+}
 
 NO_STORY = "還沒有進行中的故事。用 /list 挑選劇本，或用「/new 構想」讓 AI 創作，例如：\n/new 我是迷路的旅人，森林裡住著傲嬌魔女和她的使魔黑貓"
 
@@ -282,7 +298,7 @@ class Bot:
             return f"你在這個頻道的故事裡叫「{self.player_name(chat_id, player)}」。用「/name 名字」更改"
         if arg in ("重設", "reset"):
             self.stories.set_player_name(chat_id, player.id, None)
-            return f"已改回你的 Discord 名稱「{player.name}」"
+            return f"已改回你原本的顯示名稱「{player.name}」"
         name = arg[:MAX_PLAYER_NAME]
         self.stories.set_player_name(chat_id, player.id, name)
         return f"好的，在這個頻道的故事裡，大家會叫你「{name}」"

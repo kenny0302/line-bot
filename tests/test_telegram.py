@@ -1,0 +1,365 @@
+import asyncio
+import logging
+from concurrent.futures import Future
+
+import httpx
+import pytest
+
+from line_bot import telegram_channel as tg
+from line_bot.bot import Bot
+from line_bot.config import Settings
+from line_bot.content import Character, Scenario
+from line_bot.memory import NullMemory
+from line_bot.store import StoryStore
+from line_bot.story import Beat
+from line_bot.telegram_channel import MAX_TEXT, Target, TelegramAPI, TelegramChannel, TelegramError
+
+REPLY = "[旁白] 夜深了。\n[久遠] 「學弟。」\n[凜] 「哼。」"
+PRIVATE = Target(42, None, True)
+KENNY = {"id": 7, "is_bot": False, "first_name": "kenny"}
+
+
+class StreamLLM:
+    def chat(self, system, history):
+        return REPLY
+
+    def stream(self, system, history):
+        for i in range(0, len(REPLY), 4):
+            yield REPLY[i : i + 4]
+
+
+class SyncExecutor:
+    def submit(self, fn, *args):
+        fn(*args)
+        f = Future()
+        f.set_result(None)
+        return f
+
+
+class FakeAPI:
+    def __init__(self):
+        self.calls = []
+
+    async def call(self, method, **params):
+        self.calls.append((method, params))
+        return {}
+
+    async def close(self):
+        pass
+
+    @property
+    def sent(self):
+        return [p for m, p in self.calls if m == "sendMessage"]
+
+
+def make(tmp_path, **kw):
+    sc = Scenario("s", "測試", "", [Character("k", "久遠", description="x"), Character("r", "凜", description="y")], opening="[久遠] 開場")
+    bot = Bot(StreamLLM(), StoryStore(tmp_path / "s.db"), NullMemory(), SyncExecutor(), library=None)
+    bot.library.scenarios.append(sc)
+    api = FakeAPI()
+    ch = TelegramChannel(bot, "token", api=api, private_interval=0, group_interval=0, **kw)
+    ch.username = "storybot"
+    return ch, api
+
+
+def message(text, chat_type="private", chat=42, user=KENNY, **extra):
+    return {"message": {"message_id": 1, "chat": {"id": chat, "type": chat_type}, "from": user, "text": text, **extra}}
+
+
+def test_play_and_chat_stream_as_bold_names(tmp_path):
+    ch, api = make(tmp_path)
+
+    async def run():
+        await ch.handle(PRIVATE, "/play s", KENNY)
+        api.calls.clear()
+        await ch.handle(PRIVATE, "早安", KENNY)
+
+    asyncio.run(run())
+    assert [(p["chat_id"], p["text"], p.get("parse_mode")) for p in api.sent] == [
+        (42, "<b>旁白</b>\n夜深了。", "HTML"),
+        (42, "<b>久遠</b>\n「學弟。」", "HTML"),
+        (42, "<b>凜</b>\n「哼。」", "HTML"),
+    ]
+    assert ("sendChatAction", {"chat_id": 42, "action": "typing"}) in api.calls
+
+
+def test_system_messages_are_plain_text(tmp_path):
+    ch, api = make(tmp_path)
+    asyncio.run(ch.handle(PRIVATE, "/list", KENNY))
+    assert "劇本列表" in api.sent[0]["text"] and "parse_mode" not in api.sent[0]
+
+
+def test_html_is_escaped(tmp_path):
+    ch, api = make(tmp_path)
+    asyncio.run(ch.send(PRIVATE, [Beat("A&B", "1 < 2 <b>x</b>")]))
+    assert api.sent[0]["text"] == "<b>A&amp;B</b>\n1 &lt; 2 &lt;b&gt;x&lt;/b&gt;"
+
+
+def test_long_text_is_split_within_limit(tmp_path):
+    ch, api = make(tmp_path)
+    asyncio.run(ch.send(PRIVATE, [Beat("久遠", "x" * (MAX_TEXT + 5)), Beat(None, "y" * (MAX_TEXT + 5))]))
+    # 上限算的是解析後的文字：名字 + 換行 + 內文
+    assert [len(p["text"].replace("<b>", "").replace("</b>", "")) for p in api.sent] == [MAX_TEXT, 3 + 8, MAX_TEXT, 5]
+    assert all(p["text"].startswith("<b>久遠</b>\n") for p in api.sent[:2])
+
+
+def test_me_shows_telegram_user(tmp_path):
+    ch, api = make(tmp_path)
+    asyncio.run(ch.handle(PRIVATE, "/me", {"id": 7, "first_name": "Kenny", "last_name": "Huang"}))
+    assert api.sent[0]["text"] == "名稱：Kenny Huang\nID：7"
+
+
+def test_passes_display_name_and_separates_chats(tmp_path):
+    ch, _ = make(tmp_path)
+
+    async def run():
+        await ch.handle(PRIVATE, "/play s", KENNY)
+        await ch.handle(PRIVATE, "早安", KENNY)
+
+    asyncio.run(run())
+    s = ch.bot.stories.active("telegram:42")
+    assert [m.text for _, m in ch.bot.stories.unsummarized(s, 10)][-2] == "kenny：早安"
+    assert ch.bot.stories.active("telegram:43") is None
+
+
+def test_update_routes_text_and_strips_bot_mention(tmp_path):
+    ch, api = make(tmp_path)
+    asyncio.run(ch.on_update(message("/list@StoryBot", chat_type="supergroup", chat=-100)))
+    assert "劇本列表" in api.sent[0]["text"] and api.sent[0]["chat_id"] == -100
+
+
+def test_update_ignores_other_bots_commands_bots_and_empty(tmp_path):
+    ch, api = make(tmp_path)
+
+    async def run():
+        await ch.on_update(message("/list@otherbot", chat_type="group"))
+        await ch.on_update(message("/list", user={"id": 9, "is_bot": True, "first_name": "b"}))
+        await ch.on_update(message("   "))
+        await ch.on_update({"edited_message": {"text": "/list"}})
+
+    asyncio.run(run())
+    assert api.calls == []
+
+
+def test_start_shows_help(tmp_path):
+    ch, api = make(tmp_path)
+    asyncio.run(ch.on_update(message("/start")))
+    assert "沈浸式小說指令" in api.sent[0]["text"]
+
+
+def test_topic_is_its_own_story_space(tmp_path):
+    ch, api = make(tmp_path)
+
+    async def run():
+        await ch.on_update(message("/play s", chat_type="supergroup", chat=-100, message_thread_id=5, is_topic_message=True))
+        # 一般群組裡的回覆串也會帶 message_thread_id，但不是 topic
+        await ch.on_update(message("/stories", chat_type="supergroup", chat=-100, message_thread_id=9))
+
+    asyncio.run(run())
+    assert ch.bot.stories.active("telegram:-100:5") is not None
+    assert ch.bot.stories.active("telegram:-100") is None
+    assert api.sent[0]["message_thread_id"] == 5
+    assert "message_thread_id" not in api.sent[-1]
+
+
+def test_private_topic_uses_thread_id(tmp_path):
+    ch, api = make(tmp_path)
+    asyncio.run(ch.on_update(message("/play s", message_thread_id=3)))
+    assert ch.bot.stories.active("telegram:42:3") is not None and api.sent[0]["message_thread_id"] == 3
+
+
+def test_avatar_is_not_supported(tmp_path):
+    ch, api = make(tmp_path)
+    update = message("", photo=[{"file_id": "x"}], caption="/avatar 凜")
+    del update["message"]["text"]
+    asyncio.run(ch.on_update(update))
+    assert "Telegram" in api.sent[0]["text"]
+
+
+def test_name_reset_does_not_mention_discord(tmp_path):
+    ch, api = make(tmp_path)
+    asyncio.run(ch.handle(PRIVATE, "/name 重設", KENNY))
+    assert "kenny" in api.sent[0]["text"] and "Discord" not in api.sent[0]["text"]
+
+
+def test_group_sends_are_spaced_out(tmp_path, monkeypatch):
+    ch, api = make(tmp_path)
+    ch.group_interval = 3.0
+    clock, slept = [100.0], []
+
+    async def fake_sleep(seconds):
+        slept.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(tg, "_now", lambda: clock[0])
+    monkeypatch.setattr(tg, "_sleep", fake_sleep)
+    group = Target(-100, None, False)
+    asyncio.run(ch.send(group, [Beat(None, "a"), Beat(None, "b"), Beat(None, "c")]))
+    assert slept == [3.0, 3.0] and [p["text"] for p in api.sent] == ["a", "b", "c"]
+
+
+def test_commands_are_registered(tmp_path):
+    ch, api = make(tmp_path)
+    asyncio.run(ch.register_commands())
+    (method, params), = api.calls
+    names = [c["command"] for c in params["commands"]]
+    assert method == "setMyCommands" and {"list", "play", "new", "continue", "switch", "help"} <= set(names)
+    assert all(1 <= len(c["description"]) <= 256 for c in params["commands"])
+
+
+def api_with(handler):
+    return TelegramAPI("123:SECRET", transport=httpx.MockTransport(handler))
+
+
+def test_api_returns_result_and_retries_after_flood_limit(monkeypatch):
+    seen, slept = [], []
+
+    def handler(request):
+        seen.append(request.url.path)
+        if len(seen) == 1:
+            return httpx.Response(429, json={"ok": False, "error_code": 429, "description": "Too Many Requests", "parameters": {"retry_after": 2}})
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+
+    async def fake_sleep(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(tg, "_sleep", fake_sleep)
+
+    async def run():
+        api = api_with(handler)
+        try:
+            return await api.call("sendMessage", chat_id=1, text="hi")
+        finally:
+            await api.close()
+
+    assert asyncio.run(run()) == {"message_id": 1}
+    assert seen == ["/bot123:SECRET/sendMessage"] * 2 and slept == [3]
+
+
+def test_api_raises_telegram_error():
+    def handler(request):
+        return httpx.Response(401, json={"ok": False, "error_code": 401, "description": "Unauthorized"})
+
+    async def run():
+        api = api_with(handler)
+        try:
+            await api.call("getMe")
+        finally:
+            await api.close()
+
+    with pytest.raises(TelegramError) as e:
+        asyncio.run(run())
+    assert e.value.code == 401 and "SECRET" not in str(e.value)
+
+
+def test_token_is_not_logged(caplog):
+    def handler(request):
+        return httpx.Response(200, json={"ok": True, "result": {}})
+
+    async def run():
+        api = api_with(handler)
+        await api.call("getMe")
+        await api.close()
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(run())
+    assert "SECRET" not in caplog.text
+
+
+def test_start_stops_on_invalid_token(tmp_path):
+    ch, api = make(tmp_path)
+
+    async def unauthorized(method, **params):
+        api.calls.append((method, params))
+        raise TelegramError(401, "Unauthorized")
+
+    api.call = unauthorized
+    asyncio.run(asyncio.wait_for(ch.start(), 1))
+    assert [m for m, _ in api.calls] == ["getMe"]
+
+
+def test_polling_dispatches_updates_and_advances_offset(tmp_path):
+    ch, api = make(tmp_path)
+    offsets = []
+
+    async def call(method, **params):
+        if method == "getMe":
+            return {"username": "StoryBot", "can_read_all_group_messages": True}
+        if method == "getUpdates":
+            offsets.append(params.get("offset"))
+            if len(offsets) == 1:
+                return [{"update_id": 10, **message("/list")}]
+            await ch.idle()
+            raise asyncio.CancelledError
+        api.calls.append((method, params))
+        return {}
+
+    api.call = call
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(ch.start())
+    assert offsets == [None, 11] and ch.username == "storybot"
+    assert any("劇本列表" in p["text"] for p in api.sent)
+
+
+def test_allowlist_lets_listed_users_through(tmp_path):
+    ch, api = make(tmp_path, allowed_users=frozenset({7}))
+    asyncio.run(ch.on_update(message("/list")))
+    assert "劇本列表" in api.sent[0]["text"]
+
+
+def test_allowlist_refuses_others_in_private_with_their_id(tmp_path):
+    ch, api = make(tmp_path, allowed_users=frozenset({7}))
+    stranger = {"id": 99, "is_bot": False, "first_name": "x"}
+
+    async def run():
+        await ch.on_update(message("/play s", user=stranger, chat=99))
+        await ch.on_update(message("早安", user=stranger, chat=99))
+
+    asyncio.run(run())
+    assert [p["chat_id"] for p in api.sent] == [99, 99]
+    assert all("ID：99" in p["text"] and "劇本" not in p["text"] for p in api.sent)
+    assert ch.bot.stories.active("telegram:99") is None
+    assert not [m for m, _ in api.calls if m == "sendChatAction"]
+
+
+def test_allowlist_ignores_others_in_groups(tmp_path):
+    ch, api = make(tmp_path, allowed_users=frozenset({7}))
+    stranger = {"id": 99, "is_bot": False, "first_name": "x"}
+
+    async def run():
+        await ch.on_update(message("/list", chat_type="supergroup", chat=-100, user=stranger))
+        await ch.on_update(message("/list", chat_type="supergroup", chat=-100))
+
+    asyncio.run(run())
+    assert len(api.sent) == 1 and "劇本列表" in api.sent[0]["text"]
+
+
+def settings_env(monkeypatch, **env):
+    for key in ("DISCORD_BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_USERS"):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+
+def test_settings_accept_telegram_only(monkeypatch):
+    settings_env(monkeypatch, TELEGRAM_BOT_TOKEN="123:abc")
+    s = Settings.from_env()
+    assert s.telegram_token == "123:abc" and s.discord_token is None
+    assert s.telegram_allowed_users == frozenset()
+
+
+def test_settings_parse_allowed_users(monkeypatch):
+    settings_env(monkeypatch, TELEGRAM_BOT_TOKEN="123:abc", TELEGRAM_ALLOWED_USERS=" 7, 8 ,")
+    assert Settings.from_env().telegram_allowed_users == frozenset({7, 8})
+
+
+def test_settings_reject_bad_allowed_users(monkeypatch):
+    settings_env(monkeypatch, TELEGRAM_BOT_TOKEN="123:abc", TELEGRAM_ALLOWED_USERS="@kenny")
+    with pytest.raises(RuntimeError, match="TELEGRAM_ALLOWED_USERS"):
+        Settings.from_env()
+
+
+def test_settings_require_a_platform_token(monkeypatch):
+    settings_env(monkeypatch)
+    with pytest.raises(RuntimeError, match="DISCORD_BOT_TOKEN.*TELEGRAM_BOT_TOKEN"):
+        Settings.from_env()

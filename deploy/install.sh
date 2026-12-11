@@ -56,11 +56,11 @@ cd "$APP_DIR/deploy"
 if [[ ! -f .env ]]; then
     cp env.template .env
     chmod 600 .env
-    echo "已建立 $APP_DIR/deploy/.env，請填入 DISCORD_BOT_TOKEN、LLM 金鑰等設定後重新執行此腳本"
+    echo "已建立 $APP_DIR/deploy/.env，請填入 DISCORD_BOT_TOKEN 或 TELEGRAM_BOT_TOKEN、LLM 金鑰等設定後重新執行此腳本"
     exit 1
 fi
 set -a; . ./.env; set +a
-[[ -n "${DISCORD_BOT_TOKEN:-}" ]] || { echo "deploy/.env 缺少 DISCORD_BOT_TOKEN"; exit 1; }
+[[ -n "${DISCORD_BOT_TOKEN:-}${TELEGRAM_BOT_TOKEN:-}" ]] || { echo "deploy/.env 缺少 DISCORD_BOT_TOKEN 或 TELEGRAM_BOT_TOKEN（至少一個）"; exit 1; }
 
 if [[ -z "${DOMAIN:-}" ]]; then
     ip=$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')
@@ -93,4 +93,4 @@ done
 
 
 docker compose ps --format "{{.Service}} {{.Status}}"
-echo "完成：頭像網址 https://$DOMAIN/avatars/，Discord bot 會自動連線"
+echo "完成：頭像網址 https://$DOMAIN/avatars/，bot 會自動連線到已設定 token 的平台"

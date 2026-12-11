@@ -1,7 +1,7 @@
 [project]
 name = "line-bot"
 version = "0.1.0"
-description = "Discord 沈浸式小說 bot"
+description = "Discord / Telegram 沈浸式小說 bot"
 authors = [
     { name = "Kenny Huang", email = "kenny80415@gmail.com" }
 ]
@@ -11,6 +11,7 @@ dependencies = [
     "discord-py>=2.4",
     "fastapi>=0.142",
     "fastembed>=0.8.1",
+    "httpx>=0.28.1",
     "mem0ai>=2.2",
     "opencc-python-reimplemented>=0.1.7",
     "pillow>=12.3.0",
@@ -28,6 +29,5 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
-    "httpx>=0.28.1",
     "pytest>=9.1.1",
 ]

@@ -1,8 +1,8 @@
 # line-bot
 
-Discord 沈浸式小說 bot。AI 擔任導演與旁白、同時扮演多位 NPC，與使用者共寫互動小說；角色與劇情永久保存。
+Discord / Telegram 沈浸式小說 bot。AI 擔任導演與旁白、同時扮演多位 NPC，與使用者共寫互動小說；角色與劇情永久保存。
 
-（專案與套件名稱 `line-bot` / `line_bot` 沿用最初的 LINE 版本，目前只支援 Discord。）
+（專案與套件名稱 `line-bot` / `line_bot` 沿用最初的 LINE 版本，目前支援 Discord 與 Telegram，可以同時上線。）
 
 ## 指令
 
@@ -17,9 +17,9 @@ Discord 沈浸式小說 bot。AI 擔任導演與旁白、同時扮演多位 NPC�
 | `/recap` | 前情提要 |
 | `/memory` | 這個故事記住的事 |
 | `/stories`、`/switch 編號` | 列出 / 切換故事 |
-| `/avatar 角色 圖片` | 替目前故事的角色換頭像（也可傳圖並打 `/avatar 角色名`） |
-| `/name 名字` | 你在這個頻道故事裡的名字（預設是 Discord 顯示名稱；`/name 重設` 改回） |
-| `/me` | 你的 Discord 名稱與 ID |
+| `/avatar 角色 圖片` | 替目前故事的角色換頭像（也可傳圖並打 `/avatar 角色名`；僅 Discord） |
+| `/name 名字` | 你在這個頻道故事裡的名字（預設是平台上的顯示名稱；`/name 重設` 改回） |
+| `/me` | 你在該平台的名稱與 ID |
 | 其他文字 | 你在故事中的行動或對白；`@角色名 …` 對特定角色說話；`（OOC: …）` 場外對話 |
 
 ## Discord
@@ -31,6 +31,17 @@ Discord 沈浸式小說 bot。AI 擔任導演與旁白、同時扮演多位 NPC�
 - 斜線指令以伺服器為單位同步，bot 加入伺服器後立即可用。
 - Developer Portal 需開啟 **Message Content Intent**（沒開時每 60 秒重試，開了自動連上）。
 - 邀請權限：View Channels、Send Messages、Send Messages in Threads、Embed Links、Read Message History、Manage Webhooks（`permissions=275414862848`，scope `bot applications.commands`）。
+
+## Telegram
+
+- 每個聊天是一個故事空間：私訊、群組，或 topic（群組的 forum topic、私訊的 topic 各自獨立）。Discord 與 Telegram 的故事互不相通。
+- Telegram 沒有 webhook 那種「每則訊息換名字與頭像」的功能，所有段落都由同一個 bot 發出，NPC 以粗體名字標示；不顯示頭像，`/avatar` 無效。
+- 用 long polling 收訊息，不需要對外開 port 或網域。只跑 Telegram 時，Caddy、`DOMAIN`、`PUBLIC_URL` 都用不到。
+- 建立：@BotFather `/newbot` 取得 token，填入 `TELEGRAM_BOT_TOKEN`。指令選單在啟動時自動註冊。
+- 群組：預設的 privacy mode 下 bot 只收得到指令與對 bot 訊息的回覆。要讓一般訊息也算故事行動，在 @BotFather 的 Bot Settings → Group Privacy 關閉後，把 bot 重新加入群組。
+- 限速：同一個聊天依序送出並隔開間隔（私訊 1 秒、群組 3 秒，對應 Telegram 每分鐘 20 則的群組上限），多人群組裡段落會出得比 Discord 慢；被限速時依 Telegram 指定的秒數重送。
+- 限制使用者：Telegram bot 任何人找到帳號都能私訊。設 `TELEGRAM_ALLOWED_USERS`（使用者 ID，逗號分隔）後只有名單內的人能用；名單外的人私訊會收到拒絕訊息與自己的 ID，在群組裡則不回應。留空表示不限制。
+- 同一個 token 只能有一個程式在收訊息；bot token 不會寫進日誌。
 
 ## 角色庫
 
@@ -68,14 +79,14 @@ messages: 尚未摘要的近期原文 ... + [相關記憶 + 最新訊息]
 
 ## 設定
 
-複製 `.env.example` 為 `.env` 並填值：`DISCORD_BOT_TOKEN`，以及 LLM 設定（Claude：`ANTHROPIC_API_KEY`；OpenAI 相容服務：見下方「換模型」）。
+複製 `.env.example` 為 `.env` 並填值：`DISCORD_BOT_TOKEN`、`TELEGRAM_BOT_TOKEN`（至少一個，兩個都填就同時上線），以及 LLM 設定（Claude：`ANTHROPIC_API_KEY`；OpenAI 相容服務：見下方「換模型」）。
 
 ## 開發
 
 ```sh
 uv sync
 uv run pytest
-uv run line-bot            # 讀 .env，連上 Discord，HTTP 聽 PORT（預設 8080，提供頭像與 /healthz）
+uv run line-bot            # 讀 .env，連上 Discord / Telegram，HTTP 聽 PORT（預設 8080，提供頭像與 /healthz）
 ```
 
 首次啟動會下載 embedding 模型（約 220MB）。本機測試頭像需要 https，可用 `cloudflared tunnel --protocol http2 --url http://localhost:8080` 並設 `PUBLIC_URL`。
@@ -125,6 +136,7 @@ src/line_bot/
   story.py             陣容 schema、劇本格式解析、導演 / 摘要 / 記憶抽取提示詞
   store.py             SQLite：故事、角色卡、完整對話、前情提要
   content.py           角色庫 / 劇本載入
+  telegram_channel.py  Telegram 串接（long polling、粗體名字標示 NPC、送訊節流）
   avatars.py           頭像轉檔、自動圖案頭像
   config.py            環境變數
   llm/                 Provider 介面 + Claude / OpenAI 相容實作

@@ -6,7 +6,7 @@ import logging
 import discord
 from discord import app_commands
 
-from .bot import Bot, Player
+from .bot import COMMANDS, Bot, Player
 from .story import Beat
 
 log = logging.getLogger(__name__)
@@ -88,21 +88,7 @@ class DiscordChannel:
             await interaction.delete_original_response()
 
         # 斜線指令：對應到同名的文字指令
-        commands = {
-            "list": ("劇本列表", None),
-            "play": ("開始劇本", "編號"),
-            "new": ("讓 AI 依構想開新故事", "構想"),
-            "addnpc": ("在目前故事加入新角色", "構想"),
-            "cast": ("角色陣容", None),
-            "continue": ("你暫不行動，讓角色們推進劇情", None),
-            "recap": ("前情提要", None),
-            "memory": ("故事記住的事", None),
-            "stories": ("這個頻道的所有故事", None),
-            "switch": ("切換故事", "編號"),
-            "name": ("設定你在這個頻道故事裡的名字（重設：改回 Discord 名稱）", "名字"),
-            "help": ("指令說明", None),
-        }
-        for name, (desc, arg) in commands.items():
+        for name, (desc, arg) in COMMANDS.items():
             tree.add_command(self._slash(name, desc, arg))
 
     def _slash(self, name: str, desc: str, arg: str | None) -> app_commands.Command:
