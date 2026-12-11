@@ -40,7 +40,8 @@ def build_memory(s: Settings, provider=None):
         llm_config=llm_config,
         embed_model=s.memory_embed_model,
         instructions=MEMORY_INSTRUCTIONS,
-        no_thinking=s.llm_provider == "openai_compat" and not s.llm_thinking,
+        # 記憶抽取是背景的結構化輸出，不需要推理；開著只會變慢、佔掉輸出額度
+        no_thinking=s.llm_provider == "openai_compat",
         limiter=getattr(provider, "limiter", None),
     )
 

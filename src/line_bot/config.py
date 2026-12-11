@@ -2,6 +2,22 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from .llm import DEFAULT_THINKING, THINKING_LEVELS
+
+
+def parse_thinking(value: str | None) -> str:
+    """LLM_THINKING：off / low / medium / high；未設定用預設值。舊設定的 true / false 仍可用。"""
+    v = (value or "").strip().lower()
+    if not v:
+        return DEFAULT_THINKING
+    if v in ("0", "false", "no"):
+        return "off"
+    if v in ("1", "true", "yes"):
+        return DEFAULT_THINKING
+    if v not in THINKING_LEVELS:
+        raise RuntimeError(f"LLM_THINKING 必須是 {' / '.join(THINKING_LEVELS)}，收到 {value!r}")
+    return v
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -18,7 +34,7 @@ class Settings:
     public_url: str = ""
     llm_base_url: str | None = None
     llm_max_context: int | None = None
-    llm_thinking: bool = False
+    llm_thinking: str = DEFAULT_THINKING
     llm_max_parallel: int | None = None
     memory_delay: float = 0
     discord_token: str | None = None
@@ -48,7 +64,7 @@ class Settings:
             llm_effort=os.getenv("LLM_EFFORT") or None,
             llm_base_url=os.getenv("LLM_BASE_URL") or None,
             llm_max_context=int(v) if (v := os.getenv("LLM_MAX_CONTEXT")) else None,
-            llm_thinking=os.getenv("LLM_THINKING", "false").lower() in ("1", "true", "yes"),
+            llm_thinking=parse_thinking(os.getenv("LLM_THINKING")),
             llm_max_parallel=int(v) if (v := os.getenv("LLM_MAX_PARALLEL")) else None,
             memory_delay=float(os.getenv("MEMORY_DELAY_SECONDS", "0")),
             history_turns=turns,

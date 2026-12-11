@@ -14,6 +14,11 @@ class Refused(Exception):
     """模型以安全理由拒答。"""
 
 
+# 推理模型寫正文前的思考強度（openai_compat）；off 最快，越高越慢、越耗輸出額度
+THINKING_LEVELS = ("off", "low", "medium", "high")
+DEFAULT_THINKING = "medium"
+
+
 class Provider(Protocol):
     def chat(self, system: str, history: Sequence[Message]) -> str: ...
 
@@ -34,7 +39,7 @@ def create(
     *,
     base_url: str | None = None,
     max_context: int | None = None,
-    thinking: bool = False,
+    thinking: str = DEFAULT_THINKING,
     max_parallel: int | None = None,
 ) -> Provider:
     match provider:

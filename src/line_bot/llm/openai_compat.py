@@ -11,7 +11,7 @@ from typing import Any, Callable, Iterator, Sequence
 import openai
 from opencc import OpenCC
 
-from . import Message, Refused
+from . import DEFAULT_THINKING, THINKING_LEVELS, Message, Refused
 
 log = logging.getLogger(__name__)
 
@@ -59,9 +59,48 @@ class Limiter:
         return lambda *args, **kwargs: self.call(fn, *args, **kwargs)
 
 
-def no_thinking_body(thinking: bool) -> dict | None:
-    """vLLM 上的 Qwen 等推理模型預設會先輸出思考，聊天時關掉以省時間與 context。"""
-    return None if thinking else {"chat_template_kwargs": {"enable_thinking": False}}
+BODY_TOKENS = 2048
+# 推理與正文共用 max_tokens：開啟思考時把上限加大，正文才保有 BODY_TOKENS。
+# 實測同一段劇情，中等強度約用 150～1300 個推理 token，不指定強度的模型可到 3700。
+REASONING_TOKENS = {"off": 0, "low": 512, "medium": 2048, "high": 6144}
+
+
+def thinking_body(level: str, base_url: str | None = None) -> dict | None:
+    """依思考強度（off / low / medium / high）回傳要附加在請求上的參數。
+
+    OpenRouter 用它自己的 reasoning 參數，可以指定強度；
+    vLLM（ArliAI 等）只有開關：關閉時送 chat_template_kwargs，開啟時不送、由模型自己決定。
+    """
+    openrouter = "openrouter.ai" in (base_url or "")
+    if level == "off":
+        return {"reasoning": {"enabled": False}} if openrouter else {"chat_template_kwargs": {"enable_thinking": False}}
+    return {"reasoning": {"effort": level}} if openrouter else None
+
+
+LOW_REASONING = {"reasoning": {"effort": "low"}}
+
+
+def reasoning_fallback(create: Callable) -> Callable:
+    """有些 OpenRouter 模型不允許關閉推理（400 Reasoning is mandatory）：改用最低強度重送，之後都沿用。
+
+    不處理的話，這類模型會把輸出額度全花在思考上，正文是空的。
+    """
+    low = False
+
+    def call(*args, **kwargs):
+        nonlocal low
+        if low and kwargs.get("extra_body"):
+            kwargs["extra_body"] = LOW_REASONING
+        try:
+            return create(*args, **kwargs)
+        except openai.BadRequestError as e:
+            if low or not kwargs.get("extra_body") or "reasoning is mandatory" not in str(e).lower():
+                raise
+            log.warning("模型不允許關閉推理，改用最低推理強度")
+            low = True
+            return create(*args, **{**kwargs, "extra_body": LOW_REASONING})
+
+    return call
 
 
 def extract_json(text: str) -> dict[str, Any]:
@@ -80,24 +119,36 @@ class OpenAICompat:
         model: str,
         *,
         max_context: int | None = None,
-        max_tokens: int = 2048,
-        thinking: bool = False,
+        max_tokens: int = BODY_TOKENS,
+        thinking: str = DEFAULT_THINKING,
         limiter: Limiter | None = None,
         traditional: bool = True,
     ):
+        if thinking not in THINKING_LEVELS:
+            raise ValueError(f"thinking 必須是 {' / '.join(THINKING_LEVELS)}，收到 {thinking!r}")
         # 不用 SDK 自動重試：逾時重送時原請求仍在服務端排隊，會變成兩個並行請求
         self._client = openai.OpenAI(base_url=base_url, api_key=api_key, timeout=600, max_retries=0)
         self.model = model
         # bot 依此裁剪送出的歷史；None 表示不限
         self.max_context = max_context
-        self.max_tokens = max_tokens
-        self._extra = no_thinking_body(thinking)
+        # 含推理的額度；bot 也用它估算要留多少 context 給輸出
+        self.max_tokens = max_tokens + REASONING_TOKENS[thinking]
+        self._extra = thinking_body(thinking, base_url)
+        # 每次呼叫才取 self._client，測試可以換掉 client
+        self._complete = reasoning_fallback(lambda **kwargs: self._client.chat.completions.create(**kwargs))
         self.limiter = limiter or Limiter(None)
         self._traditional = traditional
 
+    def _warn_empty(self, finish_reason: str | None) -> None:
+        # 空回覆時服務端仍回 200，不記下來就看不出原因
+        log.warning(
+            "LLM 回覆是空的：model=%s finish_reason=%s（length 通常是推理把 max_tokens=%s 用完了）",
+            self.model, finish_reason, self.max_tokens,
+        )
+
     def _create(self, system: str, messages: list[dict], **kwargs) -> str:
         resp = self.limiter.call(
-            self._client.chat.completions.create,
+            self._complete,
             model=self.model,
             messages=[{"role": "system", "content": system}, *messages],
             max_tokens=self.max_tokens,
@@ -108,6 +159,8 @@ class OpenAICompat:
         if choice.finish_reason == "content_filter":
             raise Refused("content_filter")
         text = _THINK.sub("", choice.message.content or "").strip()
+        if not text:
+            self._warn_empty(choice.finish_reason)
         return to_traditional(text) if self._traditional else text
 
     def chat(self, system: str, history: Sequence[Message]) -> str:
@@ -117,20 +170,21 @@ class OpenAICompat:
         messages = [{"role": "system", "content": system}, *({"role": m.role, "content": m.text} for m in history)]
         with self.limiter.slot():
             resp = self.limiter.retry(
-                self._client.chat.completions.create,
+                self._complete,
                 model=self.model,
                 messages=messages,
                 max_tokens=self.max_tokens,
                 extra_body=self._extra,
                 stream=True,
             )
-            buf, thinking = "", None
+            buf, thinking, wrote, finish = "", None, False, None
             for chunk in resp:
                 if not chunk.choices:
                     continue
                 choice = chunk.choices[0]
                 if choice.finish_reason == "content_filter":
                     raise Refused("content_filter")
+                finish = choice.finish_reason or finish
                 piece = choice.delta.content or ""
                 if thinking is not False:
                     # 開頭的 <think>…</think> 先暫存，結束後才吐出正文
@@ -144,9 +198,13 @@ class OpenAICompat:
                     else:
                         continue
                 if piece:
+                    wrote = True
                     yield to_traditional(piece) if self._traditional else piece
             if thinking is None and buf:
+                wrote = True
                 yield to_traditional(buf) if self._traditional else buf
+            if not wrote:
+                self._warn_empty(finish)
 
     def structured(self, system: str, prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
         messages = [{"role": "user", "content": prompt}]

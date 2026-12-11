@@ -61,6 +61,8 @@ CHAPTER_LIMIT = 2
 QUERY_CONTEXT = 200
 # 一次交給記憶抽取的訊息數（三輪左右），補做積壓時不會超出模型的 context
 MEMORY_BATCH = 6
+# 串流在送出任何段落前失敗時的總嘗試次數
+STREAM_ATTEMPTS = 2
 
 
 @dataclass(frozen=True)
@@ -285,22 +287,30 @@ class Bot:
         if emit is None or not hasattr(self.llm, "stream"):
             answer = self.llm.chat(system, history)
             return answer, st.parse_script(answer, names)
-        answer, sent = "", 0
-        try:
-            for piece in self.llm.stream(system, history):
-                answer += piece
-                # parse_script 會合併同角色的連續段落，所以除了最後一段，其餘都已定稿
-                done = st.parse_script(answer, names)[:-1]
-                if len(done) > sent:
-                    emit(done[sent:])
-                    sent = len(done)
-        except Exception:
-            if sent:
-                # 已經送出部分內容，這輪不存檔，提示玩家重來
-                log.exception("stream interrupted after %d beats", sent)
-                raise _Interrupted() from None
-            raise
-        return answer, st.parse_script(answer, names)[sent:]
+        for attempt in range(STREAM_ATTEMPTS):
+            answer, sent = "", 0
+            try:
+                for piece in self.llm.stream(system, history):
+                    answer += piece
+                    # parse_script 會合併同角色的連續段落，所以除了最後一段，其餘都已定稿
+                    done = st.parse_script(answer, names)[:-1]
+                    if len(done) > sent:
+                        emit(done[sent:])
+                        sent = len(done)
+            except Refused:
+                raise
+            except Exception:
+                if sent:
+                    # 已經送出部分內容，這輪不存檔，提示玩家重來
+                    log.exception("stream interrupted after %d beats", sent)
+                    raise _Interrupted() from None
+                if attempt + 1 == STREAM_ATTEMPTS:
+                    raise
+                # 上游（尤其免費模型）偶爾一開頭就斷線；還沒送出任何內容，重送玩家不會察覺
+                log.warning("stream failed before any beat, retrying", exc_info=True)
+                continue
+            return answer, st.parse_script(answer, names)[sent:]
+        raise AssertionError("unreachable")
 
     def player_name(self, chat_id: str, player: Player | None) -> str | None:
         if not player:

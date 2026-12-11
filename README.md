@@ -100,7 +100,7 @@ uv run line-bot            # 讀 .env，連上 Discord / Telegram，HTTP 聽 POR
 `src/line_bot/llm/__init__.py` 定義 `Provider`（`chat`、`stream`、`structured`）。內建：
 
 - `claude`（預設 `claude-opus-5-5`，`LLM_EFFORT` 預設 `medium`）
-- `openai_compat`：ArliAI、OpenRouter、NovelAI、vLLM 等，設 `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`；`LLM_MAX_CONTEXT` 有限時自動裁剪歷史；`LLM_MAX_PARALLEL` 限制並行請求（主對話與 mem0 共用、超限自動重試）；推理模型預設關閉思考（`LLM_THINKING`）；簡體字自動轉繁體。
+- `openai_compat`：ArliAI、OpenRouter、NovelAI、vLLM 等，設 `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`；`LLM_MAX_CONTEXT` 有限時自動裁剪歷史；`LLM_MAX_PARALLEL` 限制並行請求（主對話與 mem0 共用、超限自動重試）；推理模型的思考強度用 `LLM_THINKING` 設定（`off`／`low`／`medium`／`high`，預設 `medium`；OpenRouter 可分強度，vLLM 系只有開關；記憶抽取固定關閉）；簡體字自動轉繁體。
 
 主對話、記憶抽取、前情提要走同一家服務商（避免另一家的內容政策擋掉對話紀錄）；記憶抽取可用 `MEMORY_LLM_MODEL` 改用較便宜的模型。
 

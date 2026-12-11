@@ -5,7 +5,7 @@ import pytest
 from line_bot import llm
 from line_bot.bot import STORY_START, Bot, fit_history
 from line_bot.llm import Message
-from line_bot.llm.openai_compat import extract_json, no_thinking_body
+from line_bot.llm.openai_compat import extract_json, thinking_body
 from line_bot.memory import NullMemory
 from line_bot.store import StoryStore
 
@@ -15,9 +15,180 @@ def test_extract_json_handles_think_and_fences():
     assert extract_json('好的：{"a": 1} 以上') == {"a": 1}
 
 
-def test_no_thinking_body():
-    assert no_thinking_body(False) == {"chat_template_kwargs": {"enable_thinking": False}}
-    assert no_thinking_body(True) is None
+OPENROUTER = "https://openrouter.ai/api/v1"
+MANDATORY = "Reasoning is mandatory for this endpoint and cannot be disabled."
+
+
+def test_thinking_body_for_vllm_is_on_or_off():
+    # vLLM（ArliAI 等）只有開關，沒有強度
+    assert thinking_body("off") == {"chat_template_kwargs": {"enable_thinking": False}}
+    assert thinking_body("off", "https://api.arliai.com/v1") == {"chat_template_kwargs": {"enable_thinking": False}}
+    for level in ("low", "medium", "high"):
+        assert thinking_body(level) is None
+
+
+def test_thinking_body_for_openrouter_carries_effort():
+    assert thinking_body("off", OPENROUTER) == {"reasoning": {"enabled": False}}
+    for level in ("low", "medium", "high"):
+        assert thinking_body(level, OPENROUTER) == {"reasoning": {"effort": level}}
+
+
+def test_parse_thinking_levels_and_legacy_booleans():
+    from line_bot.config import parse_thinking
+
+    assert parse_thinking(None) == "medium" and parse_thinking("") == "medium"
+    assert [parse_thinking(v) for v in ("off", "LOW", " medium ", "high")] == ["off", "low", "medium", "high"]
+    # 舊設定是布林
+    assert [parse_thinking(v) for v in ("false", "0", "no")] == ["off"] * 3
+    assert [parse_thinking(v) for v in ("true", "1", "yes")] == ["medium"] * 3
+    with pytest.raises(RuntimeError, match="LLM_THINKING"):
+        parse_thinking("max")
+
+
+def test_settings_thinking_defaults_to_medium(monkeypatch):
+    from line_bot.config import Settings
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+    monkeypatch.delenv("LLM_THINKING", raising=False)
+    assert Settings.from_env().llm_thinking == "medium"
+    monkeypatch.setenv("LLM_THINKING", "off")
+    assert Settings.from_env().llm_thinking == "off"
+
+
+def test_thinking_adds_room_for_reasoning_on_top_of_the_reply():
+    from line_bot.llm.openai_compat import OpenAICompat
+
+    sizes = {level: OpenAICompat(OPENROUTER, "k", "m", thinking=level).max_tokens for level in ("off", "low", "medium", "high")}
+    assert sizes["off"] == 2048
+    assert sizes["off"] < sizes["low"] < sizes["medium"] < sizes["high"]
+
+
+def test_request_sends_effort_and_enlarged_max_tokens():
+    from types import SimpleNamespace as NS
+
+    from line_bot.llm.openai_compat import OpenAICompat
+
+    p = OpenAICompat(OPENROUTER, "k", "m", thinking="medium")
+    p._client, completions = fake_client(NS(choices=[choice("你好")]))
+    assert p.chat("sys", [Message("user", "hi")]) == "你好"
+    assert completions.calls[0]["extra_body"] == {"reasoning": {"effort": "medium"}}
+    assert completions.calls[0]["max_tokens"] == p.max_tokens > 2048
+
+
+def test_create_passes_thinking_level():
+    p = llm.create("openai_compat", "m", "k", base_url=OPENROUTER, thinking="high")
+    assert p._extra == {"reasoning": {"effort": "high"}}
+    assert llm.create("openai_compat", "m", "k", base_url=OPENROUTER)._extra == {"reasoning": {"effort": "medium"}}
+
+
+def bad_request(message: str):
+    import httpx
+    import openai as oa
+
+    return oa.BadRequestError(message, response=httpx.Response(400, request=httpx.Request("POST", "https://x")), body=None)
+
+
+def test_reasoning_fallback_switches_to_low_effort_when_reasoning_is_mandatory():
+    from line_bot.llm.openai_compat import LOW_REASONING, reasoning_fallback
+
+    seen = []
+
+    def create(**kwargs):
+        seen.append(kwargs.get("extra_body"))
+        if kwargs.get("extra_body") == {"reasoning": {"enabled": False}}:
+            raise bad_request(MANDATORY)
+        return "ok"
+
+    call = reasoning_fallback(create)
+    assert call(model="m", extra_body={"reasoning": {"enabled": False}}) == "ok"
+    assert seen == [{"reasoning": {"enabled": False}}, LOW_REASONING]
+    # 之後直接用最低強度，不再先撞一次 400
+    assert call(model="m", extra_body={"reasoning": {"enabled": False}}) == "ok"
+    assert seen[2:] == [LOW_REASONING]
+
+
+def test_reasoning_fallback_leaves_other_errors_and_plain_calls_alone():
+    import openai as oa
+
+    from line_bot.llm.openai_compat import reasoning_fallback
+
+    def rejects(**kwargs):
+        raise bad_request("json_schema is not supported")
+
+    with pytest.raises(oa.BadRequestError):
+        reasoning_fallback(rejects)(model="m", extra_body={"reasoning": {"enabled": False}})
+
+    seen = []
+    call = reasoning_fallback(lambda **kwargs: seen.append(kwargs) or "ok")
+    assert call(model="m", extra_body=None) == "ok" and seen == [{"model": "m", "extra_body": None}]
+
+
+class FakeCompletions:
+    def __init__(self, result):
+        self.result, self.calls = result, []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        return self.result(kwargs) if callable(self.result) else self.result
+
+
+def fake_client(result):
+    from types import SimpleNamespace as NS
+
+    completions = FakeCompletions(result)
+    return NS(chat=NS(completions=completions)), completions
+
+
+def choice(content, finish_reason="stop"):
+    from types import SimpleNamespace as NS
+
+    return NS(finish_reason=finish_reason, message=NS(content=content), delta=NS(content=content))
+
+
+def test_openrouter_requests_disable_reasoning_and_fall_back_when_mandatory():
+    from types import SimpleNamespace as NS
+
+    from line_bot.llm.openai_compat import LOW_REASONING, OpenAICompat
+
+    def result(kwargs):
+        if kwargs["extra_body"] == {"reasoning": {"enabled": False}}:
+            raise bad_request(MANDATORY)
+        return NS(choices=[choice("你好")])
+
+    p = OpenAICompat(OPENROUTER, "k", "m", thinking="off")
+    p._client, completions = fake_client(result)
+    assert p.chat("sys", [Message("user", "hi")]) == "你好"
+    assert [c["extra_body"] for c in completions.calls] == [{"reasoning": {"enabled": False}}, LOW_REASONING]
+
+
+def test_empty_reply_is_logged_with_finish_reason(caplog):
+    from types import SimpleNamespace as NS
+
+    from line_bot.llm.openai_compat import OpenAICompat
+
+    p = OpenAICompat(OPENROUTER, "k", "m", thinking="off")
+    p._client, _ = fake_client(NS(choices=[choice("", "length")]))
+    with caplog.at_level("WARNING", logger="line_bot.llm.openai_compat"):
+        assert p.chat("sys", [Message("user", "hi")]) == ""
+    assert "finish_reason=length" in caplog.text
+
+    caplog.clear()
+    p._client, _ = fake_client([NS(choices=[choice(None, None)]), NS(choices=[choice(None, "length")])])
+    with caplog.at_level("WARNING", logger="line_bot.llm.openai_compat"):
+        assert list(p.stream("sys", [Message("user", "hi")])) == []
+    assert "finish_reason=length" in caplog.text
+
+
+def test_normal_reply_is_not_logged_as_empty(caplog):
+    from types import SimpleNamespace as NS
+
+    from line_bot.llm.openai_compat import OpenAICompat
+
+    p = OpenAICompat(OPENROUTER, "k", "m", thinking="off")
+    p._client, _ = fake_client([NS(choices=[choice("推開門", None)]), NS(choices=[choice(None, "stop")])])
+    with caplog.at_level("WARNING", logger="line_bot.llm.openai_compat"):
+        assert "".join(p.stream("sys", [Message("user", "hi")])) == "推開門"
+    assert caplog.text == ""
 
 
 def test_create_requires_settings():

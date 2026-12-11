@@ -93,7 +93,11 @@ class Mem0Memory:
             # mem0 的 OpenAI 設定不能帶 extra_body / 並行控制，直接包住它的 client
             create = client.chat.completions.create
             if no_thinking:
-                create = functools.partial(create, extra_body={"chat_template_kwargs": {"enable_thinking": False}})
+                from ..llm.openai_compat import reasoning_fallback, thinking_body
+
+                # 與主對話用同一套關閉思考的參數（依服務商而不同）
+                base_url = llm_config.get("config", {}).get("openai_base_url")
+                create = functools.partial(reasoning_fallback(create), extra_body=thinking_body("off", base_url))
             client.chat.completions.create = limiter.wrap(create) if limiter else create
         self._lock = threading.Lock()
 
