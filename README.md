@@ -14,6 +14,7 @@ Discord / Telegram 沈浸式小說 bot。AI 擔任導演與旁白、同時扮演
 | `/addnpc 構想` | 在目前故事加入新 NPC |
 | `/cast` | 角色陣容（不顯示秘密） |
 | `/continue` | 玩家暫不行動，讓 NPC 之間互動推進劇情 |
+| `/retry` | 對上一段回覆不滿意時重新生成：玩家那句不變，新回覆成功才取代舊的。Telegram 會自動收回舊的那幾則訊息（48 小時內、bot 沒重啟過）；Discord 舊訊息會留著 |
 | `/recap` | 前情提要 |
 | `/memory` | 這個故事記住的事 |
 | `/stories`、`/switch 編號` | 列出 / 切換故事 |

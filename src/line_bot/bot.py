@@ -24,6 +24,7 @@ HELP_TEXT = """沈浸式小說指令：
 /addnpc 構想 - 在目前故事加入新角色
 /cast - 查看角色陣容
 /continue - 你暫不行動，讓角色們自己推進劇情
+/retry - 對上一段回覆不滿意，重新生成（你說的那句不變）
 /recap - 前情提要
 /memory - 故事記住的事
 /stories - 所有故事
@@ -40,6 +41,7 @@ COMMANDS: dict[str, tuple[str, str | None]] = {
     "addnpc": ("在目前故事加入新角色", "構想"),
     "cast": ("角色陣容", None),
     "continue": ("你暫不行動，讓角色們推進劇情", None),
+    "retry": ("對上一段回覆不滿意，重新生成", None),
     "recap": ("前情提要", None),
     "memory": ("故事記住的事", None),
     "stories": ("這個頻道的所有故事", None),
@@ -49,6 +51,8 @@ COMMANDS: dict[str, tuple[str, str | None]] = {
 }
 
 NO_STORY = "還沒有進行中的故事。用 /list 挑選劇本，或用「/new 構想」讓 AI 創作，例如：\n/new 我是迷路的旅人，森林裡住著傲嬌魔女和她的使魔黑貓"
+
+NO_RETRY = "沒有可以重新生成的回覆：要先有一輪對話（開場白不能重新生成）"
 
 MAX_PLAYER_NAME = 20
 STORY_START = "（故事開始）"
@@ -151,8 +155,12 @@ class Bot:
         chat_id: str,
         emit: Callable[[list[Beat]], None] | None = None,
         player: Player | None = None,
+        on_replace: Callable[[], None] | None = None,
     ) -> list[Beat]:
-        """回傳尚未送出的段落；有 emit 時串流生成，每段寫好就先透過 emit 送出。"""
+        """回傳尚未送出的段落；有 emit 時串流生成，每段寫好就先透過 emit 送出。
+
+        on_replace：/retry 的新回覆即將送出、上一段回覆作廢時呼叫一次，平台可藉此收回舊訊息。
+        """
         cmd, _, arg = text.partition(" ")
         arg = arg.strip()
         match cmd.lower():
@@ -174,6 +182,8 @@ class Bot:
                 return [sys(f"《{s.title}》\n{st.render_card(s.card, full=False)}")] if s else [sys(NO_STORY)]
             case "/continue" | "/next":
                 return self.chat(CONTINUE, chat_id, emit)
+            case "/retry" | "/regen" | "/reroll":
+                return self.regenerate(chat_id, emit, on_replace)
             case "/recap":
                 s = self.stories.active(chat_id)
                 if not s:
@@ -343,27 +353,77 @@ class Bot:
             if not s:
                 return [sys(NO_STORY)]
             recent = [m for _, m in self.stories.unsummarized(s, limit=self.keep * 2 + 4)]
-            memories, chapters = self._recall(s, memory_query(text, recent))
-            history = [*recent, Message("user", st.with_memories(said, memories, chapters))]
-            if history[0].role == "assistant":
-                history.insert(0, Message("user", STORY_START))
-            system = st.system_prompt(s.card, s.summary)
-            history = fit_history(system, history, self.budget)
-            try:
-                answer, beats = self._generate(system, history, st.names(s.card), emit)
-            except _Interrupted:
-                return [sys("（回覆中斷了，這段不會記錄，請再傳一次）")]
-            except Refused:
-                return [sys("（這段劇情我沒辦法寫，換個方向試試？）")]
-            except Exception:
-                log.exception("llm chat failed")
-                return [sys("（AI 暫時無法回應，請稍後再試）")]
-            if not answer.strip():
-                return [sys("（AI 沒有產生回覆）")]
+            answer, beats = self._produce(s, said, text, recent, emit)
+            if answer is None:
+                return beats
             user_msg, reply = Message("user", said), Message("assistant", answer)
             self.stories.add_messages(s.id, user_msg, reply)
 
         # 記憶抽取與摘要都要再呼叫 LLM，放背景執行不拖慢回覆
+        self._schedule(chat_id, s.id)
+        return beats
+
+    def _produce(self, s, said: str, query: str, recent: list[Message], emit) -> tuple[str | None, list[Beat]]:
+        """對玩家的 said 生成回覆。成功回傳（完整回覆、尚未送出的段落）；失敗回傳（None、要給玩家看的說明）。"""
+        memories, chapters = self._recall(s, memory_query(query, recent))
+        history = [*recent, Message("user", st.with_memories(said, memories, chapters))]
+        if history[0].role == "assistant":
+            history.insert(0, Message("user", STORY_START))
+        system = st.system_prompt(s.card, s.summary)
+        history = fit_history(system, history, self.budget)
+        try:
+            answer, beats = self._generate(system, history, st.names(s.card), emit)
+        except _Interrupted:
+            return None, [sys("（回覆中斷了，這段不會記錄，請再傳一次）")]
+        except Refused:
+            return None, [sys("（這段劇情我沒辦法寫，換個方向試試？）")]
+        except Exception:
+            log.exception("llm chat failed")
+            return None, [sys("（AI 暫時無法回應，請稍後再試）")]
+        if not answer.strip():
+            return None, [sys("（AI 沒有產生回覆）")]
+        return answer, beats
+
+    def regenerate(
+        self,
+        chat_id: str,
+        emit: Callable[[list[Beat]], None] | None = None,
+        on_replace: Callable[[], None] | None = None,
+    ) -> list[Beat]:
+        """重新生成最後一段回覆：玩家那句不變；新回覆成功才取代舊的，失敗時故事裡的舊回覆原樣保留。"""
+        with self._locks[chat_id]:
+            s = self.stories.active(chat_id)
+            if not s:
+                return [sys(NO_STORY)]
+            rows = self.stories.unsummarized(s, limit=self.keep * 2 + 6)
+            if len(rows) < 2 or rows[-1][1].role != "assistant" or rows[-2][1].role != "user":
+                return [sys(NO_RETRY)]
+            (user_id, user_msg), (reply_id, _) = rows[-2], rows[-1]
+            replaced = False
+
+            def replace() -> None:
+                nonlocal replaced
+                if not replaced:
+                    replaced = True
+                    if on_replace:
+                        on_replace()
+
+            def emit_new(beats: list[Beat]) -> None:
+                # 第一段新內容送出前，先讓平台收回舊的那段
+                replace()
+                emit(beats)
+
+            recent = [m for _, m in rows[:-2]]
+            answer, beats = self._produce(s, user_msg.text, user_msg.text, recent, emit_new if emit else None)
+            if answer is None:
+                if replaced:
+                    beats = [*beats, sys("（故事仍停在原本那段回覆，可以再 /retry 一次）")]
+                return beats
+            replace()
+            self.stories.replace_message(reply_id, answer)
+            # 舊回覆可能已經整理進長期記憶：這一輪用新內容再整理一次
+            self.stories.rewind_memorized(s.id, user_id - 1)
+
         self._schedule(chat_id, s.id)
         return beats
 

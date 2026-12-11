@@ -172,6 +172,20 @@ class StoryStore:
         with self._lock, self._db:
             self._db.execute("UPDATE stories SET memorized_upto = ? WHERE id = ?", (upto, story_id))
 
+    def rewind_memorized(self, story_id: int, upto: int) -> None:
+        """讓 upto 之後的訊息重新整理進長期記憶（內容被取代時）；進度只會往回，不會往前。"""
+        with self._lock, self._db:
+            self._db.execute(
+                "UPDATE stories SET memorized_upto = MIN(memorized_upto, ?) WHERE id = ?", (upto, story_id)
+            )
+
+    def replace_message(self, message_id: int, text: str) -> None:
+        """原地改寫一則訊息（重新生成的回覆），id 與順序不變。"""
+        with self._lock, self._db:
+            self._db.execute(
+                "UPDATE messages SET text = ?, created_at = ? WHERE id = ?", (text, time.time(), message_id)
+            )
+
     def pending_memory(self) -> list[tuple[str, int]]:
         """還有對話沒整理進長期記憶的故事：（chat_id、story_id）。"""
         with self._lock:

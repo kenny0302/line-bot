@@ -39,10 +39,21 @@ class SyncExecutor:
 class FakeAPI:
     def __init__(self):
         self.calls = []
+        self.last_id = 100
+        self.fail: dict[str, Exception] = {}
 
     async def call(self, method, **params):
         self.calls.append((method, params))
+        if method in self.fail:
+            raise self.fail[method]
+        if method == "sendMessage":
+            self.last_id += 1
+            return {"message_id": self.last_id}
         return {}
+
+    @property
+    def deleted(self):
+        return [p for m, p in self.calls if m == "deleteMessages"]
 
     async def close(self):
         pass
@@ -363,3 +374,129 @@ def test_settings_require_a_platform_token(monkeypatch):
     settings_env(monkeypatch)
     with pytest.raises(RuntimeError, match="DISCORD_BOT_TOKEN.*TELEGRAM_BOT_TOKEN"):
         Settings.from_env()
+
+
+# --- /retry：重新生成並收回上一段回覆 ---
+
+
+async def chat_once(ch, api, text="早安"):
+    """送一句話，回傳這輪 bot 送出的訊息 id。"""
+    before = api.last_id
+    await ch.handle(PRIVATE, text, KENNY)
+    return list(range(before + 1, api.last_id + 1))
+
+
+def test_retry_retracts_the_previous_reply_before_sending_the_new_one(tmp_path):
+    ch, api = make(tmp_path)
+
+    async def run():
+        await ch.handle(PRIVATE, "/play s", KENNY)
+        old = await chat_once(ch, api)
+        api.calls.clear()
+        new = await chat_once(ch, api, "/retry")
+        return old, new
+
+    old, new = asyncio.run(run())
+    assert len(old) == 3 and len(new) == 3
+    steps = [(m, p.get("message_ids")) for m, p in api.calls if m in ("deleteMessages", "sendMessage")]
+    # 舊的三則先收回，新內容才送出
+    assert steps == [("deleteMessages", old), ("sendMessage", None), ("sendMessage", None), ("sendMessage", None)]
+    assert api.deleted == [{"chat_id": 42, "message_ids": old}]
+
+
+def test_second_retry_retracts_the_regenerated_reply(tmp_path):
+    ch, api = make(tmp_path)
+
+    async def run():
+        await ch.handle(PRIVATE, "/play s", KENNY)
+        await chat_once(ch, api)
+        first = await chat_once(ch, api, "/retry")
+        await chat_once(ch, api, "/retry")
+        return first
+
+    first = asyncio.run(run())
+    assert api.deleted[-1]["message_ids"] == first
+
+
+def test_command_replies_in_between_are_not_retracted(tmp_path):
+    ch, api = make(tmp_path)
+
+    async def run():
+        await ch.handle(PRIVATE, "/play s", KENNY)
+        old = await chat_once(ch, api)
+        await ch.handle(PRIVATE, "/cast", KENNY)
+        await ch.handle(PRIVATE, "/retry", KENNY)
+        return old
+
+    old = asyncio.run(run())
+    # /cast 的回覆是系統訊息，收回的仍是上一段劇情
+    assert api.deleted == [{"chat_id": 42, "message_ids": old}]
+
+
+def test_failed_retry_retracts_nothing(tmp_path):
+    ch, api = make(tmp_path)
+
+    class Down:
+        def stream(self, system, history):
+            raise RuntimeError("upstream down")
+            yield  # pragma: no cover
+
+    async def run():
+        await ch.handle(PRIVATE, "/play s", KENNY)
+        await chat_once(ch, api)
+        ch.bot.llm = Down()
+        api.calls.clear()
+        await ch.handle(PRIVATE, "/retry", KENNY)
+
+    asyncio.run(run())
+    assert api.deleted == []
+    assert "暫時無法回應" in api.sent[-1]["text"]
+
+
+def test_retry_with_nothing_to_regenerate_retracts_nothing(tmp_path):
+    ch, api = make(tmp_path)
+
+    async def run():
+        await ch.handle(PRIVATE, "/play s", KENNY)
+        await ch.handle(PRIVATE, "/retry", KENNY)
+
+    asyncio.run(run())
+    # 開場白不能重新生成，也不該被收回
+    assert api.deleted == [] and "沒有可以重新生成" in api.sent[-1]["text"]
+
+
+def test_retract_failure_does_not_block_the_new_reply(tmp_path, caplog):
+    ch, api = make(tmp_path)
+
+    async def run():
+        await ch.handle(PRIVATE, "/play s", KENNY)
+        await chat_once(ch, api)
+        # 例如超過 48 小時，Telegram 不讓刪
+        api.fail["deleteMessages"] = TelegramError(400, "Bad Request: message can't be deleted")
+        api.calls.clear()
+        return await chat_once(ch, api, "/retry")
+
+    with caplog.at_level(logging.WARNING, logger="line_bot.telegram_channel"):
+        new = asyncio.run(run())
+    assert len(new) == 3 and "retract failed" in caplog.text
+
+
+def test_retry_after_restart_still_regenerates(tmp_path):
+    ch, api = make(tmp_path)
+
+    async def run():
+        await ch.handle(PRIVATE, "/play s", KENNY)
+        await chat_once(ch, api)
+        ch._last_reply.clear()  # 重啟後不記得舊訊息的 id
+        return await chat_once(ch, api, "/retry")
+
+    new = asyncio.run(run())
+    assert api.deleted == [] and len(new) == 3
+
+
+def test_retract_splits_into_batches_of_100(tmp_path):
+    ch, api = make(tmp_path)
+    ch._last_reply[PRIVATE.cid] = list(range(1, 151))
+    asyncio.run(ch._retract(PRIVATE))
+    assert [len(p["message_ids"]) for p in api.deleted] == [100, 50]
+    assert PRIVATE.cid not in ch._last_reply

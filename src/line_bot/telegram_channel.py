@@ -24,6 +24,8 @@ POLL_TIMEOUT = 50
 TYPING_INTERVAL = 4
 RETRY_DELAY = 5
 MAX_FLOOD_RETRIES = 3
+# deleteMessages 一次最多 100 則
+DELETE_BATCH = 100
 # 送訊間隔：單一聊天約每秒 1 則，群組每分鐘 20 則
 PRIVATE_INTERVAL = 1.0
 GROUP_INTERVAL = 3.0
@@ -124,6 +126,8 @@ class TelegramChannel:
         self._tasks: set[asyncio.Task] = set()
         self._send_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._next_send: dict[int, float] = {}
+        # 每個故事空間最近一段劇情回覆的訊息 id，/retry 時用來收回；只存在記憶體，重啟後就不收回舊訊息
+        self._last_reply: dict[str, list[int]] = {}
 
     async def start(self) -> None:
         if not await self._connect():
@@ -249,20 +253,30 @@ class TelegramChannel:
             if cmd == "/start":
                 text = "/help"
             loop = asyncio.get_running_loop()
+            # 這一輪送出的劇情訊息 id
+            story: list[int] = []
 
             def emit(beats: list[Beat]) -> None:
                 # 在工作執行緒裡呼叫：排進 event loop 並等它送完，維持段落順序
-                asyncio.run_coroutine_threadsafe(self.send(target, beats), loop).result()
+                asyncio.run_coroutine_threadsafe(self.send(target, beats, story), loop).result()
+
+            def on_replace() -> None:
+                # /retry 的新內容送出前，先收回上一段
+                asyncio.run_coroutine_threadsafe(self._retract(target), loop).result()
 
             player = Player(str(user["id"]), display_name(user))
             typing = asyncio.create_task(self._typing(target))
             try:
                 rest = await loop.run_in_executor(
-                    None, lambda: self.bot.respond(text, target.cid, emit=emit, player=player)
+                    None,
+                    lambda: self.bot.respond(text, target.cid, emit=emit, player=player, on_replace=on_replace),
                 )
             finally:
                 typing.cancel()
-            await self.send(target, rest)
+            await self.send(target, rest, story)
+            # 以系統訊息收尾表示這輪沒完成（中斷、失敗）或只是指令回覆，不算一段可以被收回的劇情
+            if story and not any(beat.speaker is None for beat in rest):
+                self._last_reply[target.cid] = story
         except Exception:
             log.exception("telegram handle failed")
 
@@ -274,14 +288,26 @@ class TelegramChannel:
         except TelegramError:
             pass
 
-    async def send(self, target: Target, beats: list[Beat]) -> None:
+    async def send(self, target: Target, beats: list[Beat], story: list[int] | None = None) -> None:
+        """送出段落；有給 story 時，把劇情段落（有說話者）的訊息 id 記進去。"""
         for beat in beats:
             if not beat.text.strip():
                 continue
             for part in render(beat):
-                await self._post(target, part)
+                message_id = await self._post(target, part)
+                if story is not None and beat.speaker is not None and message_id is not None:
+                    story.append(message_id)
 
-    async def _post(self, target: Target, part: dict) -> None:
+    async def _retract(self, target: Target) -> None:
+        """收回這個故事空間最近一段劇情回覆。Telegram 只允許刪 48 小時內的訊息；刪不掉不影響新回覆。"""
+        ids = self._last_reply.pop(target.cid, [])
+        for i in range(0, len(ids), DELETE_BATCH):
+            try:
+                await self.api.call("deleteMessages", chat_id=target.chat, message_ids=ids[i : i + DELETE_BATCH])
+            except TelegramError as e:
+                log.warning("telegram retract failed: %s", e)
+
+    async def _post(self, target: Target, part: dict) -> int | None:
         interval = self.private_interval if target.private else self.group_interval
         # 同一個聊天依序送出，並隔開間隔，避免撞到 Telegram 的限速
         async with self._send_locks[target.chat]:
@@ -289,6 +315,7 @@ class TelegramChannel:
             if wait > 0:
                 await _sleep(wait)
             try:
-                await self.api.call("sendMessage", **target.params(), **part)
+                sent = await self.api.call("sendMessage", **target.params(), **part)
             finally:
                 self._next_send[target.chat] = _now() + interval
+        return (sent or {}).get("message_id")
