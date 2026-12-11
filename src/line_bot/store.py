@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS stories (
     card TEXT NOT NULL,
     summary TEXT NOT NULL DEFAULT '',
     summarized_upto INTEGER NOT NULL DEFAULT 0,
+    memorized_upto INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS stories_chat ON stories(chat_id);
@@ -51,6 +52,8 @@ class Story:
     card: dict
     summary: str
     summarized_upto: int
+    # 已整理進長期記憶的最後一則訊息 id
+    memorized_upto: int = 0
 
 
 class StoryStore:
@@ -60,16 +63,29 @@ class StoryStore:
         self._db = sqlite3.connect(str(path), check_same_thread=False)
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.executescript(_SCHEMA)
+        self._upgrade()
         self._lock = threading.Lock()
+
+    def _upgrade(self) -> None:
+        columns = {row[1] for row in self._db.execute("PRAGMA table_info(stories)")}
+        if "memorized_upto" in columns:
+            return
+        with self._db:
+            self._db.execute("ALTER TABLE stories ADD COLUMN memorized_upto INTEGER NOT NULL DEFAULT 0")
+            # 升級前的對話當時已經整理過，從現有的最後一則之後開始記
+            self._db.execute(
+                "UPDATE stories SET memorized_upto = "
+                "COALESCE((SELECT MAX(id) FROM messages WHERE story_id = stories.id), 0)"
+            )
 
     def _story(self, row) -> Story | None:
         if row is None:
             return None
         from .story import normalize_card
 
-        return Story(row[0], row[1], row[2], normalize_card(json.loads(row[3])), row[4], row[5])
+        return Story(row[0], row[1], row[2], normalize_card(json.loads(row[3])), row[4], row[5], row[6])
 
-    _COLS = "id, chat_id, title, card, summary, summarized_upto"
+    _COLS = "id, chat_id, title, card, summary, summarized_upto, memorized_upto"
 
     def create_story(self, chat_id: str, title: str, card: dict) -> Story:
         with self._lock, self._db:
@@ -141,6 +157,29 @@ class StoryStore:
             self._db.execute(
                 "UPDATE stories SET summary = ?, summarized_upto = ? WHERE id = ?", (summary, upto, story_id)
             )
+
+    def unmemorized(self, story_id: int, limit: int) -> list[tuple[int, Message]]:
+        """還沒整理進長期記憶的訊息，從最舊的開始取 limit 則。"""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT m.id, m.role, m.text FROM messages m JOIN stories s ON s.id = m.story_id "
+                "WHERE m.story_id = ? AND m.id > s.memorized_upto ORDER BY m.id LIMIT ?",
+                (story_id, limit),
+            ).fetchall()
+        return [(r[0], Message(r[1], r[2])) for r in rows]
+
+    def update_memorized(self, story_id: int, upto: int) -> None:
+        with self._lock, self._db:
+            self._db.execute("UPDATE stories SET memorized_upto = ? WHERE id = ?", (upto, story_id))
+
+    def pending_memory(self) -> list[tuple[str, int]]:
+        """還有對話沒整理進長期記憶的故事：（chat_id、story_id）。"""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT s.chat_id, s.id FROM stories s WHERE EXISTS "
+                "(SELECT 1 FROM messages m WHERE m.story_id = s.id AND m.id > s.memorized_upto) ORDER BY s.id"
+            ).fetchall()
+        return [(r[0], r[1]) for r in rows]
 
     def update_card(self, story_id: int, card: dict) -> None:
         with self._lock, self._db:

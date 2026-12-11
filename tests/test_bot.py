@@ -37,12 +37,16 @@ class FakeLLM:
         self.resp, self.err = REPLY, None
         self.system, self.history = "", []
         self.summaries = 0
+        self.chapter_prompts: list[str] = []
         self.npc_name = "吟遊詩人"
 
     def chat(self, system, history):
         if system == st.SUMMARY_SYSTEM:
             self.summaries += 1
             return f"摘要{self.summaries}"
+        if system == st.CHAPTER_SYSTEM:
+            self.chapter_prompts.append(history[0].text)
+            return f"章節{len(self.chapter_prompts)}"
         self.system, self.history = system, list(history)
         if self.err:
             raise self.err
@@ -59,13 +63,26 @@ class FakeMemory(NullMemory):
     def __init__(self):
         self.store: dict[tuple, list[str]] = {}
         self.queries: list[str] = []
+        self.limits: list[int] = []
+        self.chapters: dict[tuple, list[str]] = {}
+        self.fail_adds = 0
 
     def search(self, chat_id, story_id, query, limit=8):
         self.queries.append(query)
+        self.limits.append(limit)
         return self.store.get((chat_id, story_id), [])[:limit]
 
     def add(self, chat_id, story_id, messages):
+        if self.fail_adds:
+            self.fail_adds -= 1
+            raise RuntimeError("llm busy")
         self.store.setdefault((chat_id, story_id), []).extend(m.text for m in messages if m.role == "user")
+
+    def add_chapter(self, chat_id, story_id, text):
+        self.chapters.setdefault((chat_id, story_id), []).append(text)
+
+    def search_chapters(self, chat_id, story_id, query, limit=2):
+        return self.chapters.get((chat_id, story_id), [])[:limit]
 
     def list(self, chat_id, story_id):
         return self.store.get((chat_id, story_id), [])
@@ -155,7 +172,91 @@ def test_continue_lets_npcs_act(bot, llm, mem):
     beats = bot.respond("/continue", "c")
     assert [b.speaker for b in beats] == ["旁白", "公主", "宰相"]
     assert texts(llm.history)[-1] == CONTINUE
-    assert mem.queries == []  # 沒有玩家輸入就不搜尋記憶
+    # 沒有玩家輸入時，用上一段劇情的結尾去找相關記憶
+    assert mem.queries == [CARD["opening_scene"][-200:]]
+
+
+def test_memory_query_adds_previous_reply_to_short_messages(bot, llm, mem):
+    bot.respond("/new 王城", "c")
+    bot.respond("好", "c")
+    assert mem.queries == ["好\n" + CARD["opening_scene"][-200:]]
+    assert mem.limits == [12]
+
+
+def test_failed_memory_add_is_retried_on_the_next_turn(bot, mem):
+    bot.respond("/new 王城", "c")
+    mem.fail_adds = 1
+    bot.respond("一", "c")
+    assert mem.store == {}
+    bot.respond("二", "c")
+    assert list(mem.store.values()) == [["一", "二"]]
+
+
+def test_unprocessed_turns_are_memorized_after_restart(llm, mem, db):
+    b = Bot(llm, StoryStore(db), mem, SyncExecutor(), history_turns=10, memory_delay=60)
+    b.respond("/new 王城", "c")
+    b.respond("一", "c")
+    for timer in b._timers.values():
+        timer.cancel()  # 模擬還在等閒置時就被重啟
+    assert mem.store == {}
+    restarted = make_bot(llm, mem, db)
+    restarted.catch_up()
+    assert list(mem.store.values()) == [["一"]]
+    restarted.catch_up()
+    assert list(mem.store.values()) == [["一"]]  # 已整理過的不會重做
+
+
+def test_existing_database_is_upgraded_without_reprocessing(db):
+    import sqlite3
+
+    old = sqlite3.connect(db)
+    old.executescript(
+        """
+        CREATE TABLE stories (id INTEGER PRIMARY KEY, chat_id TEXT NOT NULL, title TEXT NOT NULL, card TEXT NOT NULL,
+            summary TEXT NOT NULL DEFAULT '', summarized_upto INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL);
+        CREATE TABLE messages (id INTEGER PRIMARY KEY, story_id INTEGER NOT NULL, role TEXT NOT NULL,
+            text TEXT NOT NULL, created_at REAL NOT NULL);
+        INSERT INTO stories (id, chat_id, title, card, created_at) VALUES (1, 'c', 't', '{"cast": []}', 0);
+        INSERT INTO messages (story_id, role, text, created_at) VALUES (1, 'user', 'a', 0), (1, 'assistant', 'b', 0);
+        """
+    )
+    old.commit()
+    old.close()
+    store = StoryStore(db)
+    assert store.get(1).memorized_upto == 2 and store.pending_memory() == []
+    StoryStore(db)  # 再開一次不會出錯
+    store.add_messages(1, st.Message("user", "c"))
+    assert store.pending_memory() == [("c", 1)]
+    assert [m.text for _, m in store.unmemorized(1, 10)] == ["c"]
+
+
+def test_summarizing_also_files_a_chapter_that_later_turns_recall(llm, mem, db):
+    b = make_bot(llm, mem, db, turns=1)
+    b.respond("/new 王城", "c")
+    for s in ["一", "二"]:
+        b.respond(s, "c")
+    sid = b.stories.active("c").id
+    assert mem.chapters == {("c", sid): ["章節1"]}
+    # 章節紀錄寫的是被併入提要的那段原文
+    assert "[玩家] 一" in llm.chapter_prompts[0] and "二" not in llm.chapter_prompts[0]
+    b.respond("三", "c")
+    latest = llm.history[-1].text
+    assert "<相關章節" in latest and "- 章節1" in latest and latest.endswith("三")
+    assert latest.index("<相關章節") < latest.index("<相關記憶")
+    assert "相關章節" not in llm.system
+
+
+def test_no_chapter_lookup_before_the_first_summary(bot, llm, mem):
+    mem.search_chapters = lambda *a, **k: pytest.fail("還沒摘要過，不該找章節")
+    bot.respond("/new 王城", "c")
+    bot.respond("一", "c")
+
+
+def test_with_memories_blocks():
+    assert st.with_memories("嗨", [], []) == "嗨"
+    assert st.with_memories("嗨", ["甲"]).endswith("</相關記憶>\n\n嗨")
+    only_chapters = st.with_memories("嗨", [], ["乙"])
+    assert "- 乙" in only_chapters and "相關記憶" not in only_chapters and only_chapters.endswith("嗨")
 
 
 def test_add_npc(bot, llm):

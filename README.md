@@ -61,7 +61,7 @@ Discord / Telegram 沈浸式小說 bot。AI 擔任導演與旁白、同時扮演
 
 ```
 system:   導演規則 + 設定（世界觀 + NPC 陣容）+ 前情提要
-messages: 尚未摘要的近期原文 ... + [相關記憶 + 最新訊息]
+messages: 尚未摘要的近期原文 ... + [相關章節紀錄 + 相關記憶 + 最新訊息]
 ```
 
 | 層 | 內容 | 儲存 |
@@ -70,11 +70,15 @@ messages: 尚未摘要的近期原文 ... + [相關記憶 + 最新訊息]
 | 完整對話 | 每一則原文，永不刪除 | SQLite `data/story.db` |
 | 近期原文 | 最近 `CHAT_HISTORY_TURNS`～2 倍輪；`LLM_MAX_CONTEXT` 有限時依字數裁剪 | 由對話表讀出 |
 | 前情提要 | 原文超過門檻時，背景把較舊部分壓縮進摘要 | SQLite |
-| 劇情記憶 | mem0 抽取事件、關係、承諾、伏筆、新人物地點；回覆前語意搜尋最相關 8 筆 | qdrant `data/qdrant`（fastembed 本機 embedding） |
+| 章節紀錄 | 舊原文併入前情提要時，同一段另寫一則 400 字以內的紀錄，原文直接存、不再重壓；回覆前取最相關 2 則 | qdrant（`run_id=故事:chapter`） |
+| 劇情記憶 | mem0 抽取事件、關係、承諾、伏筆、新人物地點；回覆前語意搜尋最相關 12 筆 | qdrant `data/qdrant`（fastembed 本機 embedding） |
 
-- 相關記憶附在最新訊息而非 system，前面的歷史保持不變，可吃 prompt cache。
+- 前情提要只有 1200 字、每次都重壓，越舊的細節越模糊；章節紀錄補的就是這一塊。還沒摘要過的故事沒有章節紀錄。
+- 搜尋條件是「玩家這句話＋上一段回覆的結尾」，短句也找得到相關的事；`/continue` 用上一段回覆的結尾去找。
+- 相關記憶與章節紀錄附在最新訊息而非 system，前面的歷史保持不變，可吃 prompt cache。
 - mem0 以 `user_id=頻道`、`run_id=故事` 劃分，故事之間互不干擾。
 - 記憶抽取與摘要在單一背景 worker 依序執行；`MEMORY_DELAY_SECONDS>0` 時等頻道閒置才整理（服務商並行數少時避免搶名額）。
+- 每個故事記錄「已整理進記憶到第幾則」（`stories.memorized_upto`），抽取成功才往前推。抽取失敗、或還在等閒置就被重啟的對話，下一輪或下次啟動時會補做。升級時既有對話視為已整理，不會整批重抽。
 - `data/` 就是全部的故事與記憶，請定期備份。
 
 ## 設定
@@ -132,11 +136,11 @@ bot 必須是單一 process（Discord 連線、qdrant 本機模式與 SQLite 鎖
 src/line_bot/
   app.py               FastAPI：GET /avatars、GET /healthz；lifespan 啟動 Discord
   discord_channel.py   Discord 串接（webhook 扮演 NPC、斜線指令、/avatar）
+  telegram_channel.py  Telegram 串接（long polling、粗體名字標示 NPC、送訊節流）
   bot.py               指令、對話流程、串流拆段、背景記憶與摘要
   story.py             陣容 schema、劇本格式解析、導演 / 摘要 / 記憶抽取提示詞
   store.py             SQLite：故事、角色卡、完整對話、前情提要
   content.py           角色庫 / 劇本載入
-  telegram_channel.py  Telegram 串接（long polling、粗體名字標示 NPC、送訊節流）
   avatars.py           頭像轉檔、自動圖案頭像
   config.py            環境變數
   llm/                 Provider 介面 + Claude / OpenAI 相容實作

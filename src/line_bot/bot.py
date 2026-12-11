@@ -54,6 +54,14 @@ MAX_PLAYER_NAME = 20
 STORY_START = "（故事開始）"
 CONTINUE = "（繼續）"
 
+# 每輪附上的相關記憶條數、章節紀錄則數
+MEMORY_LIMIT = 12
+CHAPTER_LIMIT = 2
+# 搜尋記憶時附上上一段回覆結尾的字數
+QUERY_CONTEXT = 200
+# 一次交給記憶抽取的訊息數（三輪左右），補做積壓時不會超出模型的 context
+MEMORY_BATCH = 6
+
 
 @dataclass(frozen=True)
 class Player:
@@ -90,6 +98,15 @@ def fit_history(system: str, history: list[Message], budget: int | None) -> list
     return kept
 
 
+def memory_query(text: str, recent: list[Message]) -> str:
+    """搜尋記憶用的字串：玩家這句話加上上一段回覆的結尾，「好」「然後呢」這種短句才找得到相關的事。"""
+    last = next((m.text for m in reversed(recent) if m.role == "assistant"), "")
+    tail = last[-QUERY_CONTEXT:]
+    if text == CONTINUE:
+        return tail
+    return f"{text}\n{tail}" if tail else text
+
+
 class _Interrupted(Exception):
     """串流中途失敗且已送出部分段落。"""
 
@@ -120,7 +137,6 @@ class Bot:
         self._locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
         # >0 時等聊天室閒置這麼多秒才整理記憶與摘要，避免與下一輪對話搶並行額度
         self.memory_delay = memory_delay
-        self._pending: dict[tuple[str, int], list[Message]] = {}
         self._timers: dict[tuple[str, int], threading.Timer] = {}
         self._pending_lock = threading.Lock()
         # 有 context 上限的模型（例如 12K）要預留輸出空間
@@ -317,12 +333,8 @@ class Bot:
             if not s:
                 return [sys(NO_STORY)]
             recent = [m for _, m in self.stories.unsummarized(s, limit=self.keep * 2 + 4)]
-            try:
-                memories = self.memory.search(chat_id, s.id, text) if text != CONTINUE else []
-            except Exception:
-                log.exception("memory search failed")
-                memories = []
-            history = [*recent, Message("user", st.with_memories(said, memories))]
+            memories, chapters = self._recall(s, memory_query(text, recent))
+            history = [*recent, Message("user", st.with_memories(said, memories, chapters))]
             if history[0].role == "assistant":
                 history.insert(0, Message("user", STORY_START))
             system = st.system_prompt(s.card, s.summary)
@@ -342,16 +354,33 @@ class Bot:
             self.stories.add_messages(s.id, user_msg, reply)
 
         # 記憶抽取與摘要都要再呼叫 LLM，放背景執行不拖慢回覆
-        self._schedule(chat_id, s.id, [user_msg, reply])
+        self._schedule(chat_id, s.id)
         return beats
 
-    def _schedule(self, chat_id: str, story_id: int, messages: list[Message]) -> None:
+    def _recall(self, s, query: str) -> tuple[list[str], list[str]]:
+        """回傳（相關記憶、相關章節紀錄）；搜尋失敗就當作沒有，不擋對話。"""
+        if not query:
+            return [], []
+        try:
+            memories = self.memory.search(s.chat_id, s.id, query, limit=MEMORY_LIMIT)
+            # 章節紀錄在舊對話併入前情提要時才產生，還沒摘要過就不用找
+            chapters = self.memory.search_chapters(s.chat_id, s.id, query, limit=CHAPTER_LIMIT) if s.summary else []
+        except Exception:
+            log.exception("memory search failed")
+            return [], []
+        return memories, chapters
+
+    def catch_up(self) -> None:
+        """啟動時補做上次沒整理完的記憶（例如還在等閒置就被重啟、或抽取失敗）。"""
+        for chat_id, story_id in self.stories.pending_memory():
+            self.background.submit(self._after_turn, chat_id, story_id)
+
+    def _schedule(self, chat_id: str, story_id: int) -> None:
         if self.memory_delay <= 0:
-            self.background.submit(self._after_turn, chat_id, story_id, messages)
+            self.background.submit(self._after_turn, chat_id, story_id)
             return
         key = (chat_id, story_id)
         with self._pending_lock:
-            self._pending.setdefault(key, []).extend(messages)
             if timer := self._timers.get(key):
                 timer.cancel()
             timer = threading.Timer(self.memory_delay, self._flush, args=(key,))
@@ -361,20 +390,24 @@ class Bot:
 
     def _flush(self, key: tuple[str, int]) -> None:
         with self._pending_lock:
-            messages = self._pending.pop(key, [])
             self._timers.pop(key, None)
-        if messages:
-            self.background.submit(self._after_turn, key[0], key[1], messages)
+        self.background.submit(self._after_turn, *key)
 
-    def _after_turn(self, chat_id: str, story_id: int, messages: list[Message]) -> None:
+    def _after_turn(self, chat_id: str, story_id: int) -> None:
         try:
-            self.memory.add(chat_id, story_id, messages)
+            self._memorize(chat_id, story_id)
         except Exception:
             log.exception("memory add failed")
         try:
             self._maybe_summarize(story_id)
         except Exception:
             log.exception("summarize failed")
+
+    def _memorize(self, chat_id: str, story_id: int) -> None:
+        """把還沒進長期記憶的對話分批交給記憶層；成功才推進進度，失敗的留到下一輪或重啟後再補。"""
+        while batch := self.stories.unmemorized(story_id, MEMORY_BATCH):
+            self.memory.add(chat_id, story_id, [m for _, m in batch])
+            self.stories.update_memorized(story_id, batch[-1][0])
 
     def _maybe_summarize(self, story_id: int) -> None:
         s = self.stories.get(story_id)
@@ -399,8 +432,15 @@ class Bot:
         if not old:
             return
         summary = st.summarize(self.llm, s.summary, [m for _, m in old])
-        if summary:
-            self.stories.update_summary(story_id, summary, old[-1][0])
+        if not summary:
+            return
+        self.stories.update_summary(story_id, summary, old[-1][0])
+        # 提要會被反覆重壓；同一段原文另存一則章節紀錄，之後依相關度取回
+        try:
+            if chapter := st.chapter(self.llm, [m for _, m in old]).strip():
+                self.memory.add_chapter(s.chat_id, story_id, chapter)
+        except Exception:
+            log.exception("chapter failed")
 
     def _list_stories(self, chat_id: str) -> str:
         stories = self.stories.list(chat_id)

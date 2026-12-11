@@ -2,6 +2,7 @@
 
 import re
 from dataclasses import dataclass
+from typing import Sequence
 
 from .llm import Message, Provider
 
@@ -119,6 +120,19 @@ SUMMARY_PROMPT = """以下是目前的前情提要與之後新發生的劇情。
 </新劇情>"""
 
 
+CHAPTER_SYSTEM = "你是小說編輯，負責把多角色互動小說的一段劇情寫成章節紀錄。一律使用繁體中文。"
+
+CHAPTER_PROMPT = """把以下這段劇情寫成章節紀錄。之後的劇情提到相關的人事物時，會拿這份紀錄出來對照。
+- 依時間順序寫出具體發生的事：誰在哪裡、對誰做了什麼、說了哪些關鍵的話
+- 保留前情提要容易略去的細節：原話重點、物品、地點、數字、稱呼、約定的內容
+- 寫出人名，不用代稱；只寫文中明確發生的事，不推測、不評論
+- 400 字以內，只輸出章節紀錄本文
+
+<劇情>
+{transcript}
+</劇情>"""
+
+
 @dataclass(frozen=True)
 class Beat:
     """一段輸出；speaker 為 None 表示系統訊息（不顯示角色名）。"""
@@ -200,12 +214,16 @@ def system_prompt(card: dict, summary: str) -> str:
     return "\n\n".join(parts)
 
 
-def with_memories(text: str, memories: list[str]) -> str:
-    """把相關記憶附在最新一則訊息前；放這裡而非 system，才不會破壞前面歷史的 prompt cache。"""
-    if not memories:
-        return text
-    block = "\n".join(f"- {m}" for m in memories)
-    return f"<相關記憶（系統提供，供你參考，不是玩家的發言）>\n{block}\n</相關記憶>\n\n{text}"
+def with_memories(text: str, memories: Sequence[str], chapters: Sequence[str] = ()) -> str:
+    """把相關的章節紀錄與記憶附在最新一則訊息前；放這裡而非 system，才不會破壞前面歷史的 prompt cache。"""
+    parts = []
+    if chapters:
+        block = "\n".join(f"- {c}" for c in chapters)
+        parts.append(f"<相關章節（系統提供的舊劇情紀錄，供你參考，不是玩家的發言）>\n{block}\n</相關章節>")
+    if memories:
+        block = "\n".join(f"- {m}" for m in memories)
+        parts.append(f"<相關記憶（系統提供，供你參考，不是玩家的發言）>\n{block}\n</相關記憶>")
+    return "\n\n".join([*parts, text])
 
 
 def create_card(llm: Provider, idea: str) -> dict:
@@ -219,6 +237,11 @@ def create_npc(llm: Provider, card: dict, summary: str, idea: str) -> dict:
 
 def transcript(msgs: list[Message]) -> str:
     return "\n\n".join(f"[玩家] {m.text}" if m.role == "user" else m.text for m in msgs)
+
+
+def chapter(llm: Provider, msgs: list[Message]) -> str:
+    """把一段原文寫成獨立的章節紀錄；不像前情提要會被反覆重壓，細節不隨時間流失。"""
+    return llm.chat(CHAPTER_SYSTEM, [Message("user", CHAPTER_PROMPT.format(transcript=transcript(msgs)))])
 
 
 def summarize(llm: Provider, summary: str, msgs: list[Message]) -> str:

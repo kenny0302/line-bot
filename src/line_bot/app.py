@@ -72,6 +72,7 @@ def create_app(settings: Settings | None = None, bot: Bot | None = None) -> Fast
             memory_delay=s.memory_delay,
             avatar_dir=avatar_dir,
         )
+        bot.catch_up()
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         # Discord（gateway）與 Telegram（long polling）都是主動連出去，與 FastAPI 共用同一個 event loop；

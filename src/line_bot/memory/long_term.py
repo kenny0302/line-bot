@@ -15,10 +15,19 @@ log = logging.getLogger(__name__)
 class LongTermMemory(Protocol):
     def search(self, chat_id: str, story_id: int, query: str, limit: int = 8) -> list[str]: ...
     def add(self, chat_id: str, story_id: int, messages: Sequence[Message]) -> None: ...
+    def add_chapter(self, chat_id: str, story_id: int, text: str) -> None: ...
+    def search_chapters(self, chat_id: str, story_id: int, query: str, limit: int = 2) -> list[str]: ...
+    # list 要放最後：類別內在它之後的 list[str] 註記會指到這個方法
     def list(self, chat_id: str, story_id: int) -> list[str]: ...
 
 
 class NullMemory:
+    def add_chapter(self, chat_id: str, story_id: int, text: str) -> None:
+        pass
+
+    def search_chapters(self, chat_id: str, story_id: int, query: str, limit: int = 2) -> list[str]:
+        return []
+
     def search(self, chat_id: str, story_id: int, query: str, limit: int = 8) -> list[str]:
         return []
 
@@ -99,6 +108,20 @@ class Mem0Memory:
     def add(self, chat_id: str, story_id: int, messages: Sequence[Message]) -> None:
         with self._lock:
             self._mem.add([{"role": m.role, "content": m.text} for m in messages], **self._scope(chat_id, story_id))
+
+    @staticmethod
+    def _chapter_scope(chat_id: str, story_id: int) -> dict:
+        # 章節紀錄放在另一個 run_id，不會混進 /memory 的清單與一般記憶的搜尋
+        return {"user_id": chat_id, "run_id": f"{story_id}:chapter"}
+
+    def add_chapter(self, chat_id: str, story_id: int, text: str) -> None:
+        with self._lock:
+            # infer=False：原文直接存，不再經 LLM 抽取
+            self._mem.add([{"role": "assistant", "content": text}], infer=False, **self._chapter_scope(chat_id, story_id))
+
+    def search_chapters(self, chat_id: str, story_id: int, query: str, limit: int = 2) -> list[str]:
+        with self._lock:
+            return _texts(self._mem.search(query, top_k=limit, filters=self._chapter_scope(chat_id, story_id)))
 
     def list(self, chat_id: str, story_id: int) -> list[str]:
         with self._lock:
