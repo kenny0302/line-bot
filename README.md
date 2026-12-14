@@ -31,6 +31,7 @@ Discord / Telegram 沈浸式小說 bot。AI 擔任導演與旁白、同時扮演
 - 玩家訊息會加上署名（`名字：內容`）再交給 AI 與存檔，NPC 能用名字稱呼玩家、在多人頻道分辨誰在說話；角色卡指定的稱呼方式優先。
 - 斜線指令以伺服器為單位同步，bot 加入伺服器後立即可用。
 - Developer Portal 需開啟 **Message Content Intent**（沒開時每 60 秒重試，開了自動連上）。
+- 限制使用者：預設任何能私訊 bot、或把 bot 邀進自己伺服器的人都能用（花的是你的 LLM 額度）。設 `DISCORD_ALLOWED_USERS`（使用者 ID）或 `DISCORD_ALLOWED_GUILDS`（伺服器 ID），逗號分隔，之後只有名單內的使用者、或名單內伺服器裡的人能用；私訊只看使用者名單。名單外的人私訊會收到拒絕訊息與自己的 ID，在伺服器裡則不回應。兩個都留空表示不限制。另外建議在 Developer Portal → Bot 關閉 **Public Bot**，別人就無法邀請這個 bot。
 - 邀請權限：View Channels、Send Messages、Send Messages in Threads、Embed Links、Read Message History、Manage Webhooks（`permissions=275414862848`，scope `bot applications.commands`）。
 
 ## Telegram
@@ -48,7 +49,7 @@ Discord / Telegram 沈浸式小說 bot。AI 擔任導演與旁白、同時扮演
 
 作者撰寫的角色卡放在 `content/`（格式見 [content/README.md](content/README.md)）。角色設定全文**逐字**放進提示詞並列為最高準則，範例對話用來對齊語氣。
 
-頭像（依優先順序）：`/avatar` 為單一故事上傳的圖 → 角色卡的 `avatar` → 依名字自動產生的圖案頭像。一律轉成 256px 正方形 PNG，由 `GET /avatars/<檔名>` 提供（需 https 的 `PUBLIC_URL`，部署時自動用 `https://$DOMAIN`）。
+頭像（依優先順序）：`/avatar` 為單一故事上傳的圖 → 角色卡的 `avatar` → 依名字自動產生的圖案頭像。只接受 PNG、JPG、WebP，上限 1600 萬像素（例如 4000×4000），一律轉成 256px 正方形 PNG，由 `GET /avatars/<檔名>` 提供（需 https 的 `PUBLIC_URL`，部署時自動用 `https://$DOMAIN`）。
 
 ## 多角色
 

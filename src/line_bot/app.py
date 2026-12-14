@@ -82,7 +82,11 @@ def create_app(settings: Settings | None = None, bot: Bot | None = None) -> Fast
         if s.discord_token:
             from .discord_channel import DiscordChannel
 
-            channels.append(DiscordChannel(bot, s.discord_token))
+            channels.append(
+                DiscordChannel(
+                    bot, s.discord_token, allowed_users=s.discord_allowed_users, allowed_guilds=s.discord_allowed_guilds
+                )
+            )
         if s.telegram_token:
             from .telegram_channel import TelegramChannel
 

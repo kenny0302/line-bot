@@ -7,12 +7,23 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 SIZE = 256
+# 只解這幾種格式：圖片可能來自陌生人，不讓其他解碼器碰到它
+FORMATS = ("PNG", "JPEG", "WEBP")
+# 像素上限。檔案大小擋不住壓縮率極高的圖：20KB 的 13000×13000 PNG 解開要 2GB 記憶體
+MAX_PIXELS = 16_000_000
+
+
+class ImageTooLarge(ValueError):
+    """圖片的像素尺寸超過 MAX_PIXELS。"""
 
 
 def square_png(src: Path | bytes, out: Path) -> str:
     """裁成置中正方形、縮到 256px、存成 PNG，回傳檔名。"""
     out.parent.mkdir(parents=True, exist_ok=True)
-    with Image.open(io.BytesIO(src) if isinstance(src, bytes) else src) as im:
+    with Image.open(io.BytesIO(src) if isinstance(src, bytes) else src, formats=FORMATS) as im:
+        # open 只讀檔頭，要在 convert 解出全部像素之前檢查
+        if im.width * im.height > MAX_PIXELS:
+            raise ImageTooLarge(f"{im.width}×{im.height} 超過 {MAX_PIXELS} 像素")
         im = im.convert("RGBA")
         side = min(im.size)
         left, top = (im.width - side) // 2, (im.height - side) // 2

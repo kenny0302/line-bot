@@ -3,7 +3,7 @@
 ```
 content/
   characters/<角色id>.yaml   一個檔案一個角色
-  characters/<圖檔>           頭像（任意尺寸 png/jpg，載入時自動裁成 256px 正方形 PNG）
+  characters/<圖檔>           頭像（png/jpg/webp，1600 萬像素以內，載入時自動裁成 256px 正方形 PNG）
   scenarios/<劇本id>.yaml    多角色劇本（選填）
 ```
 

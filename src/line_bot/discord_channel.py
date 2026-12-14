@@ -26,9 +26,18 @@ def split_beats(beats: list[Beat]) -> list[Beat]:
 
 
 class DiscordChannel:
-    def __init__(self, bot: Bot, token: str):
+    def __init__(
+        self,
+        bot: Bot,
+        token: str,
+        allowed_users: frozenset[int] = frozenset(),
+        allowed_guilds: frozenset[int] = frozenset(),
+    ):
         self.bot = bot
         self.token = token
+        # 有設定任一份名單時，只有名單內的使用者、或名單內伺服器裡的人能用；兩份都空表示不限制
+        self.allowed_users = allowed_users
+        self.allowed_guilds = allowed_guilds
         self._webhooks: dict[int, discord.Webhook] = {}
         self._build()
 
@@ -63,6 +72,10 @@ class DiscordChannel:
         @client.event
         async def on_ready():
             log.info("discord connected as %s, guilds=%s", client.user, [g.name for g in client.guilds])
+            if not self.allowed_users and not self.allowed_guilds:
+                log.warning(
+                    "Discord 未設定 DISCORD_ALLOWED_USERS / DISCORD_ALLOWED_GUILDS：任何能私訊或邀請這個 bot 的人都能使用"
+                )
             for guild in client.guilds:
                 await self._sync(guild)
 
@@ -76,7 +89,7 @@ class DiscordChannel:
                 return
             text = message.content.strip()
             if text.lower().startswith("/avatar"):
-                await self.avatar(message.channel, text[len("/avatar"):].strip(), message.attachments)
+                await self.avatar(message.channel, text[len("/avatar"):].strip(), message.attachments, message.author)
                 return
             await self.handle(message.channel, text, message.author)
 
@@ -84,7 +97,7 @@ class DiscordChannel:
         @app_commands.rename(name="角色", image="圖片")
         async def avatar_cmd(interaction: discord.Interaction, name: str, image: discord.Attachment):
             await interaction.response.defer(ephemeral=True, thinking=True)
-            await self.avatar(interaction.channel, name, [image])
+            await self.avatar(interaction.channel, name, [image], interaction.user)
             await interaction.delete_original_response()
 
         # 斜線指令：對應到同名的文字指令
@@ -116,7 +129,29 @@ class DiscordChannel:
         except discord.HTTPException:
             log.exception("sync commands to %s failed", guild.name)
 
+    def permitted(self, channel, user: discord.abc.User) -> bool:
+        if not self.allowed_users and not self.allowed_guilds:
+            return True
+        # 私訊沒有伺服器，只看使用者名單
+        guild = getattr(channel, "guild", None)
+        return user.id in self.allowed_users or (guild is not None and guild.id in self.allowed_guilds)
+
+    async def _gate(self, channel, user: discord.abc.User) -> bool:
+        """所有入口（文字訊息、斜線指令、/avatar）都先過這裡；不在名單內回傳 False。"""
+        if self.permitted(channel, user):
+            return True
+        log.info("discord: 拒絕不在名單內的使用者 id=%s", user.id)
+        # 私訊回覆對方的 ID，方便本人加進名單；伺服器裡不出聲
+        if getattr(channel, "guild", None) is None:
+            try:
+                await channel.send(f"這個 bot 只開放給指定的使用者。\n你的 ID：{user.id}")
+            except discord.HTTPException:
+                log.warning("discord refuse failed", exc_info=True)
+        return False
+
     async def handle(self, channel, text: str, user: discord.abc.User) -> None:
+        if not await self._gate(channel, user):
+            return
         cid = chat_id(channel)
         if text.lower() == "/me":
             await channel.send(f"名稱：{user.display_name}\nID：{user.id}")
@@ -136,7 +171,9 @@ class DiscordChannel:
         except Exception:
             log.exception("discord handle failed")
 
-    async def avatar(self, channel, name: str, attachments: list[discord.Attachment]) -> None:
+    async def avatar(self, channel, name: str, attachments: list[discord.Attachment], user: discord.abc.User) -> None:
+        if not await self._gate(channel, user):
+            return
         images = [a for a in attachments if (a.content_type or "").startswith("image/")]
         if not name or not images:
             await channel.send("用法：傳一張圖片，並在訊息裡打「/avatar 角色名」（或用斜線指令 /avatar）")

@@ -60,12 +60,21 @@ class FakeUser:
     id, display_name = 7, "kenny"
 
 
-def make(tmp_path):
+class FakeGuild:
+    def __init__(self, gid):
+        self.id = gid
+
+
+class Stranger:
+    id, display_name = 99, "x"
+
+
+def make(tmp_path, **kw):
     sc = Scenario("s", "測試", "", [Character("k", "久遠", description="x", avatar="k.png"), Character("r", "凜", description="y")], opening="[久遠] 開場")
     bot = Bot(StreamLLM(), StoryStore(tmp_path / "s.db"), NullMemory(), SyncExecutor(), library=None,
               public_url="https://bot.example.com")
     bot.library.scenarios.append(sc)
-    dc = DiscordChannel(bot, "token")
+    dc = DiscordChannel(bot, "token", **kw)
     ch = FakeChannel()
 
     async def fake_webhook(channel):
@@ -148,6 +157,33 @@ def test_identicons_and_custom_avatar(tmp_path):
     assert "無法讀取" in dc.bot.set_avatar("discord:42", "凜", b"not an image")
 
 
+def test_avatar_rejects_huge_dimensions_and_other_formats(tmp_path):
+    import io
+
+    from PIL import Image
+
+    from line_bot.avatars import MAX_PIXELS
+
+    dc, ch = make(tmp_path)
+    dc.bot.avatar_dir = tmp_path / "avatars"
+    asyncio.run(dc.handle(ch, "/play s", FakeUser()))
+    before = dc.bot.icons("discord:42")["凜"]
+
+    # 檔案只有幾 KB，但解開是 MAX_PIXELS 以上的像素：要在解碼前就拒絕
+    side = int(MAX_PIXELS**0.5) + 1
+    bomb = io.BytesIO()
+    Image.new("1", (side, side)).save(bomb, "PNG")
+    assert len(bomb.getvalue()) < 100_000
+    assert "太大" in dc.bot.set_avatar("discord:42", "凜", bomb.getvalue())
+
+    gif = io.BytesIO()
+    Image.new("P", (64, 64)).save(gif, "GIF")
+    assert "無法讀取" in dc.bot.set_avatar("discord:42", "凜", gif.getvalue())
+
+    assert dc.bot.icons("discord:42")["凜"] == before
+    assert not list((tmp_path / "avatars").glob("story*.png"))
+
+
 def test_identicon_is_deterministic(tmp_path):
     from line_bot.avatars import identicon
 
@@ -171,3 +207,83 @@ def test_discord_passes_display_name(tmp_path):
     s = dc.bot.stories.active("discord:42")
     assert [m.text for _, m in dc.bot.stories.unsummarized(s, 10)][-2] == "kenny：早安"
     assert dc.tree.get_command("name") is not None
+
+
+def test_no_allowlist_lets_everyone_through(tmp_path):
+    dc, ch = make(tmp_path)
+    asyncio.run(dc.handle(ch, "/list", Stranger()))
+    assert "劇本列表" in ch.log[0][3]
+
+
+def test_allowlist_lets_listed_user_through_anywhere(tmp_path):
+    dc, ch = make(tmp_path, allowed_users=frozenset({7}))
+    asyncio.run(dc.handle(ch, "/list", FakeUser()))
+    ch.guild = FakeGuild(500)
+    asyncio.run(dc.handle(ch, "/list", FakeUser()))
+    assert len(ch.log) == 2 and all("劇本列表" in entry[3] for entry in ch.log)
+
+
+def test_allowlist_refuses_stranger_in_dm_with_their_id(tmp_path):
+    dc, ch = make(tmp_path, allowed_users=frozenset({7}))
+
+    async def run():
+        await dc.handle(ch, "/play s", Stranger())
+        await dc.handle(ch, "早安", Stranger())
+        await dc.avatar(ch, "凜", [], Stranger())
+
+    asyncio.run(run())
+    assert len(ch.log) == 3
+    assert all(kind == "bot" and "ID：99" in text and "劇本" not in text for kind, _, _, text, _ in ch.log)
+    assert dc.bot.stories.active("discord:42") is None
+
+
+def test_allowlist_ignores_stranger_in_guild(tmp_path):
+    dc, ch = make(tmp_path, allowed_users=frozenset({7}))
+    ch.guild = FakeGuild(500)
+
+    async def run():
+        await dc.handle(ch, "/play s", Stranger())
+        await dc.avatar(ch, "凜", [], Stranger())
+
+    asyncio.run(run())
+    assert ch.log == [] and dc.bot.stories.active("discord:42") is None
+
+
+def test_guild_allowlist_covers_its_members_only(tmp_path):
+    dc, ch = make(tmp_path, allowed_guilds=frozenset({500}))
+    ch.guild = FakeGuild(500)
+    asyncio.run(dc.handle(ch, "/list", Stranger()))
+    assert "劇本列表" in ch.log[0][3]
+
+    other = FakeChannel(43)
+    other.guild = FakeGuild(501)
+    dm = FakeChannel(44)
+
+    async def run():
+        await dc.handle(other, "/list", Stranger())
+        await dc.handle(dm, "/list", Stranger())
+
+    asyncio.run(run())
+    assert other.log == []
+    assert len(dm.log) == 1 and "ID：99" in dm.log[0][3]
+
+
+def test_settings_parse_discord_allowlists(monkeypatch):
+    import pytest
+
+    from line_bot.config import Settings
+
+    for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_USERS", "DISCORD_ALLOWED_USERS", "DISCORD_ALLOWED_GUILDS"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "token")
+    s = Settings.from_env()
+    assert s.discord_allowed_users == frozenset() and s.discord_allowed_guilds == frozenset()
+
+    monkeypatch.setenv("DISCORD_ALLOWED_USERS", " 7, 8 ,")
+    monkeypatch.setenv("DISCORD_ALLOWED_GUILDS", "500")
+    s = Settings.from_env()
+    assert s.discord_allowed_users == frozenset({7, 8}) and s.discord_allowed_guilds == frozenset({500})
+
+    monkeypatch.setenv("DISCORD_ALLOWED_GUILDS", "my-server")
+    with pytest.raises(RuntimeError, match="DISCORD_ALLOWED_GUILDS"):
+        Settings.from_env()

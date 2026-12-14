@@ -19,6 +19,14 @@ def parse_thinking(value: str | None) -> str:
     return v
 
 
+def parse_ids(name: str, what: str) -> frozenset[int]:
+    """以逗號分隔的數字 ID 清單；未設定或空白是空集合。"""
+    try:
+        return frozenset(int(v) for v in os.getenv(name, "").split(",") if v.strip())
+    except ValueError:
+        raise RuntimeError(f"{name} 必須是以逗號分隔的 {what}（數字）") from None
+
+
 @dataclass(frozen=True)
 class Settings:
     llm_provider: str
@@ -40,13 +48,12 @@ class Settings:
     discord_token: str | None = None
     telegram_token: str | None = None
     telegram_allowed_users: frozenset[int] = frozenset()
+    discord_allowed_users: frozenset[int] = frozenset()
+    discord_allowed_guilds: frozenset[int] = frozenset()
 
     @classmethod
     def from_env(cls) -> "Settings":
-        try:
-            allowed = frozenset(int(v) for v in os.getenv("TELEGRAM_ALLOWED_USERS", "").split(",") if v.strip())
-        except ValueError:
-            raise RuntimeError("TELEGRAM_ALLOWED_USERS 必須是以逗號分隔的 Telegram 使用者 ID（數字，可用 /me 查）") from None
+        allowed = parse_ids("TELEGRAM_ALLOWED_USERS", "Telegram 使用者 ID，可用 /me 查")
         discord_token = os.getenv("DISCORD_BOT_TOKEN") or None
         telegram_token = os.getenv("TELEGRAM_BOT_TOKEN") or None
         if not discord_token and not telegram_token:
@@ -58,6 +65,8 @@ class Settings:
             discord_token=discord_token,
             telegram_token=telegram_token,
             telegram_allowed_users=allowed,
+            discord_allowed_users=parse_ids("DISCORD_ALLOWED_USERS", "Discord 使用者 ID，可用 /me 查"),
+            discord_allowed_guilds=parse_ids("DISCORD_ALLOWED_GUILDS", "Discord 伺服器 ID"),
             llm_provider=os.getenv("LLM_PROVIDER", "claude"),
             llm_model=os.getenv("LLM_MODEL") or None,
             llm_api_key=os.getenv("LLM_API_KEY") or None,

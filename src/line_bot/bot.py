@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import story as st
-from .avatars import identicon, square_png
+from .avatars import MAX_PIXELS, ImageTooLarge, identicon, square_png
 from .content import Library
 from .llm import Message, Provider, Refused
 from .memory import LongTermMemory
@@ -267,8 +267,10 @@ class Bot:
             filename = f"story{s.id}-{hashlib.sha256(image).hexdigest()[:12]}.png"
             try:
                 square_png(image, self.avatar_dir / filename)
+            except ImageTooLarge:
+                return f"圖片尺寸太大，請縮到 {MAX_PIXELS // 1_000_000} 百萬像素以內（例如 4000×4000）"
             except Exception:
-                return "無法讀取這張圖片，請改用 PNG 或 JPG"
+                return "無法讀取這張圖片，請改用 PNG、JPG 或 WebP"
             cast = [{**n, "avatar": filename} if n["name"] == name else n for n in s.card["cast"]]
             self.stories.update_card(s.id, {**s.card, "cast": cast})
         return f"已更新「{name}」的頭像"
