@@ -1,5 +1,4 @@
 import json
-from concurrent.futures import Future
 from pathlib import Path
 
 import pytest
@@ -8,12 +7,12 @@ from PIL import Image
 
 from line_bot import story as st
 from line_bot.app import create_app
-from line_bot.bot import Bot
 from line_bot.config import Settings
 from line_bot.content import Library
 from line_bot.memory import NullMemory
 from line_bot.store import StoryStore
 from line_bot.story import Beat
+from support import make_bot as build_bot
 
 DESC = "[Character Description]\n名字：測試獅\n- 口頭禪：「呵呵呵」\n稱呼玩家為「弟弟」"
 
@@ -25,14 +24,6 @@ class FakeLLM:
     def chat(self, system, history):
         self.system = system
         return "[測試獅] （打呵欠）「弟弟回來啦，呵呵呵。」"
-
-
-class SyncExecutor:
-    def submit(self, fn, *args):
-        fn(*args)
-        f = Future()
-        f.set_result(None)
-        return f
 
 
 def write(path: Path, data: dict):
@@ -75,22 +66,22 @@ def test_library_loads_scenarios_and_avatars(lib, tmp_path):
 
 @pytest.fixture
 def bot(lib, tmp_path):
-    return Bot(FakeLLM(), StoryStore(tmp_path / "s.db"), NullMemory(), SyncExecutor(),
+    return build_bot(FakeLLM(), StoryStore(tmp_path / "s.db"), NullMemory(),
                library=lib, public_url="https://bot.example.com/")
 
 
 def test_list_and_play(bot):
-    listing = bot.respond("/list", "c")[0].text
+    listing = bot.respond("/list", "c").beats[0].text
     assert "1. 《雙人劇本》測試獅、黑貓" in listing and "2. 《測試獅》測試獅\n　 大獅" in listing
-    intro, *opening = bot.respond("/play 2", "c")
+    intro, *opening = bot.respond("/play 2", "c").beats
     assert "《測試獅》開始" in intro.text
     assert opening == [Beat("測試獅", "（她從沙發上抬頭）「你終於回來啦～」")]
-    assert "找不到" in bot.respond("/play 99", "c")[0].text
+    assert "找不到" in bot.respond("/play 99", "c").beats[0].text
 
 
 def test_authored_card_goes_into_prompt_verbatim(bot):
     bot.respond("/play lion", "c")
-    beats = bot.respond("我回來了", "c")
+    beats = bot.respond("我回來了", "c").beats
     assert beats == [Beat("測試獅", "（打呵欠）「弟弟回來啦，呵呵呵。」")]
     system = bot.llm.system
     assert f"<角色設定>\n{DESC}\n</角色設定>" in system
@@ -100,7 +91,7 @@ def test_authored_card_goes_into_prompt_verbatim(bot):
 
 def test_cast_shows_intro_only_for_authored(bot):
     bot.respond("/play duo", "c")
-    cast = bot.respond("/cast", "c")[0].text
+    cast = bot.respond("/cast", "c").beats[0].text
     assert "簡介：大獅" in cast and "你的身分" not in cast
     assert "口頭禪" not in cast and "範例台詞" not in cast
 

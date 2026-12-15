@@ -164,10 +164,10 @@ class DiscordChannel:
 
         try:
             async with channel.typing():
-                rest = await loop.run_in_executor(
+                reply = await loop.run_in_executor(
                     None, lambda: self.bot.respond(text, cid, emit=emit, player=Player(str(user.id), user.display_name))
                 )
-            await self.send(channel, rest, cid)
+            await self.send(channel, reply.beats, cid)
         except Exception:
             log.exception("discord handle failed")
 

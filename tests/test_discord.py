@@ -1,14 +1,13 @@
 import asyncio
-from concurrent.futures import Future
 
 import discord
 
-from line_bot.bot import Bot
 from line_bot.content import Character, Scenario
 from line_bot.discord_channel import MAX_TEXT, DiscordChannel, split_beats
 from line_bot.memory import NullMemory
 from line_bot.store import StoryStore
 from line_bot.story import Beat
+from support import make_bot as build_bot
 
 REPLY = "[旁白] 夜深了。\n[久遠] 「學弟。」\n[凜] 「哼。」"
 
@@ -20,14 +19,6 @@ class StreamLLM:
     def stream(self, system, history):
         for i in range(0, len(REPLY), 4):
             yield REPLY[i : i + 4]
-
-
-class SyncExecutor:
-    def submit(self, fn, *args):
-        fn(*args)
-        f = Future()
-        f.set_result(None)
-        return f
 
 
 class FakeWebhook:
@@ -71,7 +62,7 @@ class Stranger:
 
 def make(tmp_path, **kw):
     sc = Scenario("s", "測試", "", [Character("k", "久遠", description="x", avatar="k.png"), Character("r", "凜", description="y")], opening="[久遠] 開場")
-    bot = Bot(StreamLLM(), StoryStore(tmp_path / "s.db"), NullMemory(), SyncExecutor(), library=None,
+    bot = build_bot(StreamLLM(), StoryStore(tmp_path / "s.db"), NullMemory(), library=None,
               public_url="https://bot.example.com")
     bot.library.scenarios.append(sc)
     dc = DiscordChannel(bot, "token", **kw)

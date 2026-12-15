@@ -1,12 +1,10 @@
-from concurrent.futures import Future
-
 import pytest
 
-from line_bot.bot import Bot
 from line_bot.content import Character, Scenario
 from line_bot.memory import NullMemory
 from line_bot.store import StoryStore
 from line_bot.story import Beat
+from support import make_bot as build_bot
 
 REPLY = "[旁白] 夜深了。\n[久遠] （抬頭）「學弟。」\n[凜] 「哼。」\n[久遠] 「呼呼呼。」"
 
@@ -28,17 +26,9 @@ class StreamLLM:
             yield REPLY[i : i + 3]
 
 
-class SyncExecutor:
-    def submit(self, fn, *args):
-        fn(*args)
-        f = Future()
-        f.set_result(None)
-        return f
-
-
 def make(tmp_path, llm=None):
     sc = Scenario("s", "測試", "", [Character("k", "久遠", description="x"), Character("r", "凜", description="y")], opening="[久遠] 開場")
-    b = Bot(llm or StreamLLM(), StoryStore(tmp_path / "s.db"), NullMemory(), SyncExecutor())
+    b = build_bot(llm or StreamLLM(), StoryStore(tmp_path / "s.db"), NullMemory())
     b.library.scenarios.append(sc)
     b.respond("/play s", "c")
     return b
@@ -46,7 +36,7 @@ def make(tmp_path, llm=None):
 
 def run(b, text="嗨"):
     emitted: list[list[Beat]] = []
-    rest = b.respond(text, "c", emit=emitted.append)
+    rest = b.respond(text, "c", emit=emitted.append).beats
     return emitted, rest
 
 
@@ -109,4 +99,4 @@ def test_refusal_is_not_retried(tmp_path):
 
 def test_without_emit_returns_everything_at_once(tmp_path):
     b = make(tmp_path)
-    assert len(b.respond("嗨", "c")) == 4
+    assert len(b.respond("嗨", "c").beats) == 4

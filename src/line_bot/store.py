@@ -148,20 +148,14 @@ class StoryStore:
             self._db.execute("DELETE FROM active_story WHERE story_id = ?", (story_id,))
             self._db.execute("DELETE FROM stories WHERE id = ?", (story_id,))
 
-    def unsummarized(self, story: Story, limit: int) -> list[tuple[int, Message]]:
-        """尚未併入前情提要的訊息，最多取最後 limit 則（舊到新）。"""
+    def unsummarized(self, story: Story, limit: int | None = None) -> list[tuple[int, Message]]:
+        """尚未併入前情提要的訊息，最多取最後 limit 則（舊到新）；沒給 limit 就全部。"""
         with self._lock:
             rows = self._db.execute(
                 "SELECT id, role, text FROM messages WHERE story_id = ? AND id > ? ORDER BY id DESC LIMIT ?",
-                (story.id, story.summarized_upto, limit),
+                (story.id, story.summarized_upto, -1 if limit is None else limit),
             ).fetchall()
         return [(r[0], Message(r[1], r[2])) for r in reversed(rows)]
-
-    def count_unsummarized(self, story: Story) -> int:
-        with self._lock:
-            return self._db.execute(
-                "SELECT COUNT(*) FROM messages WHERE story_id = ? AND id > ?", (story.id, story.summarized_upto)
-            ).fetchone()[0]
 
     def update_summary(self, story_id: int, summary: str, upto: int) -> None:
         with self._lock, self._db:

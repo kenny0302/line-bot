@@ -2,14 +2,15 @@
 
 import logging
 import threading
-from concurrent.futures import Future
 
-from line_bot.bot import COMMANDS, HELP_TEXT, NO_STORY, Bot
+from line_bot.bot import COMMANDS, HELP_TEXT, NO_STORY
 from line_bot.content import Character, Scenario
 from line_bot.memory import NullMemory
 from line_bot.memory.long_term import Mem0Memory
 from line_bot.store import StoryStore
 from line_bot.story import Beat
+from support import DeferredExecutor, ManualTimers
+from support import make_bot as build_bot
 
 REPLY = "[旁白] 夜深了。\n[久遠] 「學弟。」"
 
@@ -25,7 +26,11 @@ class LLM:
 class RecordingMemory(NullMemory):
     def __init__(self):
         self.forgotten: list[tuple[str, int]] = []
+        self.added: list[tuple[str, int]] = []
         self.fail = None
+
+    def add(self, chat_id, story_id, messages):
+        self.added.append((chat_id, story_id))
 
     def forget(self, chat_id, story_id):
         if self.fail:
@@ -33,17 +38,9 @@ class RecordingMemory(NullMemory):
         self.forgotten.append((chat_id, story_id))
 
 
-class SyncExecutor:
-    def submit(self, fn, *args):
-        fn(*args)
-        f = Future()
-        f.set_result(None)
-        return f
-
-
 def make(tmp_path, memory=None, **kw):
     sc = Scenario("s", "測試", "", [Character("k", "久遠", description="x"), Character("r", "凜", description="y")], opening="[久遠] 開場")
-    b = Bot(LLM(), StoryStore(tmp_path / "s.db"), memory or NullMemory(), SyncExecutor(), **kw)
+    b = build_bot(LLM(), StoryStore(tmp_path / "s.db"), memory or NullMemory(), **kw)
     b.library.scenarios.append(sc)
     b.respond("/play s", "c")
     return b
@@ -60,7 +57,7 @@ def test_restart_asks_for_confirmation_and_changes_nothing(tmp_path):
     b.respond("早安", "c")
     old = b.stories.active("c")
 
-    (beat,) = b.respond("/restart", "c")
+    (beat,) = b.respond("/restart", "c").beats
 
     assert beat.speaker is None
     assert "《測試》" in beat.text and "3 則" in beat.text and "/restart 確定" in beat.text
@@ -83,7 +80,7 @@ def test_confirmed_restart_starts_over_and_deletes_the_old_story(tmp_path):
     b.respond("早安", "c")
     old = b.stories.active("c")
 
-    beats = b.respond("/restart 確定", "c")
+    beats = b.respond("/restart 確定", "c").beats
 
     new = b.stories.active("c")
     assert new.id != old.id and new.title == old.title and new.card == old.card
@@ -112,7 +109,7 @@ def test_restart_keeps_added_characters(tmp_path):
     extra = {**s.card["cast"][0], "name": "新角色"}
     b.stories.update_card(s.id, {**s.card, "cast": [*s.card["cast"], extra]})
 
-    beats = b.respond("/restart 確定", "c")
+    beats = b.respond("/restart 確定", "c").beats
 
     assert "新角色" in beats[0].text
     assert [c["name"] for c in b.stories.active("c").card["cast"]][-1] == "新角色"
@@ -132,20 +129,20 @@ def test_restart_leaves_other_stories_alone(tmp_path):
 
 
 def test_restart_without_a_story(tmp_path):
-    b = Bot(LLM(), StoryStore(tmp_path / "s.db"), NullMemory(), SyncExecutor())
-    assert b.respond("/restart 確定", "c") == [Beat(None, NO_STORY)]
+    b = build_bot(LLM(), StoryStore(tmp_path / "s.db"), NullMemory())
+    assert b.respond("/restart 確定", "c").beats == [Beat(None, NO_STORY)]
 
 
 def test_restart_cancels_pending_memory_work_for_the_old_story(tmp_path):
-    b = make(tmp_path, memory_delay=60)
+    mem = RecordingMemory()
+    timers = ManualTimers()
+    b = make(tmp_path, mem, delay=60, timer=timers)
     b.respond("早安", "c")
-    old = b.stories.active("c")
-    timer = b._timers[("c", old.id)]
+    assert len(timers.live) == 1
 
     b.respond("/restart 確定", "c")
 
-    # 60 秒的計時器不可能自己到期：finished 被設起來代表是被取消的
-    assert ("c", old.id) not in b._timers and timer.finished.is_set()
+    assert timers.live == []
 
 
 def test_memory_cleanup_failure_does_not_block_the_restart(tmp_path, caplog):
@@ -153,20 +150,25 @@ def test_memory_cleanup_failure_does_not_block_the_restart(tmp_path, caplog):
     mem.fail = RuntimeError("qdrant locked")
     b = make(tmp_path, mem)
     old = b.stories.active("c")
-    with caplog.at_level(logging.ERROR, logger="line_bot.bot"):
-        beats = b.respond("/restart 確定", "c")
+    with caplog.at_level(logging.ERROR, logger="line_bot.chronicle"):
+        beats = b.respond("/restart 確定", "c").beats
     assert b.stories.active("c").id != old.id and "重新開始" in beats[0].text
     assert "memory forget failed" in caplog.text
 
 
-def test_late_background_work_for_a_deleted_story_is_harmless(tmp_path, caplog):
-    b = make(tmp_path)
-    b.respond("早安", "c")
+def test_work_queued_before_a_restart_runs_before_the_memory_is_cleared(tmp_path, caplog):
+    mem = RecordingMemory()
+    queue = DeferredExecutor()
+    b = make(tmp_path, mem, executor=queue)
+    queue.run()
+    b.respond("早安", "c")  # 記憶整理排進佇列，還沒輪到
     old = b.stories.active("c")
     b.respond("/restart 確定", "c")
-    with caplog.at_level(logging.ERROR, logger="line_bot.bot"):
-        b._after_turn("c", old.id)  # 例如刪除前就排進佇列的記憶整理
+    with caplog.at_level(logging.ERROR, logger="line_bot.chronicle"):
+        queue.run()
     assert caplog.text == ""
+    # 舊故事的整理先跑（故事已刪，不寫任何東西），清除排在它後面
+    assert mem.added == [] and mem.forgotten == [("c", old.id)]
 
 
 def test_mem0_forget_deletes_memories_and_chapter_records():

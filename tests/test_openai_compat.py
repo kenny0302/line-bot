@@ -1,13 +1,12 @@
-from concurrent.futures import Future
-
 import pytest
 
 from line_bot import llm
-from line_bot.bot import STORY_START, Bot, fit_history
+from line_bot.bot import STORY_START, fit_history
 from line_bot.llm import Message
 from line_bot.llm.openai_compat import extract_json, thinking_body
 from line_bot.memory import NullMemory
 from line_bot.store import StoryStore
+from support import make_bot as build_bot
 
 
 def test_extract_json_handles_think_and_fences():
@@ -221,19 +220,11 @@ class TinyLLM:
         return "[旁白] " + "長" * 300
 
 
-class SyncExecutor:
-    def submit(self, fn, *args):
-        fn(*args)
-        f = Future()
-        f.set_result(None)
-        return f
-
-
 def test_small_context_trims_and_summarizes_by_size(tmp_path):
     from line_bot.content import Character, Scenario
 
     sc = Scenario("s", "測試", "", [Character("c", "角色", description="設定")], opening="[角色] 開場")
-    b = Bot(TinyLLM(), StoryStore(tmp_path / "s.db"), NullMemory(), SyncExecutor(), history_turns=10)
+    b = build_bot(TinyLLM(), StoryStore(tmp_path / "s.db"), NullMemory(), history_turns=10)
     assert b.budget == 3000 - 1000 - 512
     b.library.scenarios.append(sc)
     b.respond("/play s", "c")
@@ -242,6 +233,26 @@ def test_small_context_trims_and_summarizes_by_size(tmp_path):
     assert b.llm.summaries >= 1  # 字數超過門檻就摘要，不必等 20 則
     sent = sum(len(m.text) for m in b.llm.history)
     assert sent <= b.budget
+
+
+def test_the_last_turn_is_never_summarized(tmp_path):
+    from line_bot.content import Character, Scenario
+
+    class HugeReplies(TinyLLM):
+        def chat(self, system, history):
+            reply = super().chat(system, history)
+            return reply if reply == "摘要" else "[旁白] " + "長" * 900
+
+    sc = Scenario("s", "測試", "", [Character("c", "角色", description="設定")], opening="[角色] 開場")
+    b = build_bot(HugeReplies(), StoryStore(tmp_path / "s.db"), NullMemory(), history_turns=10)
+    b.library.scenarios.append(sc)
+    b.respond("/play s", "c")
+    for i in range(3):
+        b.respond(f"行動{i}", "c")
+    # 一段回覆就超過可用空間的 3 成，仍保留最後一輪原文，/retry 才有東西可改
+    s = b.stories.active("c")
+    assert b.llm.summaries >= 1
+    assert [m.text for _, m in b.stories.unsummarized(s, 50)] == ["行動2", "[旁白] " + "長" * 900]
 
 
 def test_to_traditional():

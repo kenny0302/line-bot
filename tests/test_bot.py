@@ -2,7 +2,6 @@ import base64
 import hashlib
 import hmac
 import json
-from concurrent.futures import Future
 from pathlib import Path
 
 import pytest
@@ -10,12 +9,14 @@ from fastapi.testclient import TestClient
 
 from line_bot import story as st
 from line_bot.app import create_app
-from line_bot.bot import CONTINUE, HELP_TEXT, NO_STORY, STORY_START, Bot
+from line_bot.bot import CONTINUE, HELP_TEXT, NO_STORY, STORY_START
 from line_bot.config import Settings
 from line_bot.llm import Refused
 from line_bot.memory import NullMemory
 from line_bot.store import StoryStore
 from line_bot.story import Beat
+from support import ManualTimers
+from support import make_bot as build_bot
 
 
 def npc(name, secret="秘密"):
@@ -88,14 +89,6 @@ class FakeMemory(NullMemory):
         return self.store.get((chat_id, story_id), [])
 
 
-class SyncExecutor:
-    def submit(self, fn, *args):
-        fn(*args)
-        f = Future()
-        f.set_result(None)
-        return f
-
-
 @pytest.fixture
 def llm():
     return FakeLLM()
@@ -112,7 +105,7 @@ def db(tmp_path):
 
 
 def make_bot(llm, mem, db, turns=10):
-    return Bot(llm, StoryStore(db), mem, SyncExecutor(), history_turns=turns)
+    return build_bot(llm, StoryStore(db), mem, history_turns=turns)
 
 
 @pytest.fixture
@@ -130,19 +123,19 @@ def plain(beats):
 
 
 def test_basic_commands(bot):
-    assert plain(bot.respond("/ping", "c")) == ["pong"]
-    assert plain(bot.respond("/HELP", "c")) == [HELP_TEXT]
+    assert plain(bot.respond("/ping", "c").beats) == ["pong"]
+    assert plain(bot.respond("/HELP", "c").beats) == [HELP_TEXT]
 
 
 def test_no_story_yet(bot):
-    assert plain(bot.respond("你好", "c")) == [NO_STORY]
-    assert plain(bot.respond("/cast", "c")) == [NO_STORY]
-    assert plain(bot.respond("/continue", "c")) == [NO_STORY]
-    assert "請在 /new 後面" in bot.respond("/new", "c")[0].text
+    assert plain(bot.respond("你好", "c").beats) == [NO_STORY]
+    assert plain(bot.respond("/cast", "c").beats) == [NO_STORY]
+    assert plain(bot.respond("/continue", "c").beats) == [NO_STORY]
+    assert "請在 /new 後面" in bot.respond("/new", "c").beats[0].text
 
 
 def test_new_story_splits_opening_by_speaker(bot):
-    intro, *opening = bot.respond("/new 王城", "c")
+    intro, *opening = bot.respond("/new 王城", "c").beats
     assert intro.speaker is None and "登場角色：公主、宰相" in intro.text
     assert opening == [
         Beat("旁白", "王座廳一片寂靜。"),
@@ -153,7 +146,7 @@ def test_new_story_splits_opening_by_speaker(bot):
 
 def test_chat_returns_beats_and_prompt_has_whole_cast(bot, llm):
     bot.respond("/new 王城", "c")
-    beats = bot.respond("@公主 我是來保護您的", "c")
+    beats = bot.respond("@公主 我是來保護您的", "c").beats
     assert [b.speaker for b in beats] == ["旁白", "公主", "宰相"]
     assert "【公主】" in llm.system and "【宰相】" in llm.system
     assert "暗中策劃政變" in llm.system  # 導演需要知道每個人的秘密
@@ -162,14 +155,14 @@ def test_chat_returns_beats_and_prompt_has_whole_cast(bot, llm):
 
 def test_cast_hides_secrets_for_generated_npcs(bot):
     bot.respond("/new 王城", "c")
-    cast = bot.respond("/cast", "c")[0].text
+    cast = bot.respond("/cast", "c").beats[0].text
     assert "【公主】" in cast and "【宰相】" in cast
     assert "政變" not in cast and "逃婚" not in cast
 
 
 def test_continue_lets_npcs_act(bot, llm, mem):
     bot.respond("/new 王城", "c")
-    beats = bot.respond("/continue", "c")
+    beats = bot.respond("/continue", "c").beats
     assert [b.speaker for b in beats] == ["旁白", "公主", "宰相"]
     assert texts(llm.history)[-1] == CONTINUE
     # 沒有玩家輸入時，用上一段劇情的結尾去找相關記憶
@@ -193,16 +186,15 @@ def test_failed_memory_add_is_retried_on_the_next_turn(bot, mem):
 
 
 def test_unprocessed_turns_are_memorized_after_restart(llm, mem, db):
-    b = Bot(llm, StoryStore(db), mem, SyncExecutor(), history_turns=10, memory_delay=60)
+    # 計時器不觸發：模擬還在等閒置時就被重啟
+    b = build_bot(llm, StoryStore(db), mem, delay=60, timer=ManualTimers())
     b.respond("/new 王城", "c")
     b.respond("一", "c")
-    for timer in b._timers.values():
-        timer.cancel()  # 模擬還在等閒置時就被重啟
     assert mem.store == {}
     restarted = make_bot(llm, mem, db)
-    restarted.catch_up()
+    restarted.chronicler.catch_up()
     assert list(mem.store.values()) == [["一"]]
-    restarted.catch_up()
+    restarted.chronicler.catch_up()
     assert list(mem.store.values()) == [["一"]]  # 已整理過的不會重做
 
 
@@ -261,13 +253,13 @@ def test_with_memories_blocks():
 
 def test_add_npc(bot, llm):
     bot.respond("/new 王城", "c")
-    assert "新角色加入：吟遊詩人" in bot.respond("/addnpc 神秘詩人", "c")[0].text
+    assert "新角色加入：吟遊詩人" in bot.respond("/addnpc 神秘詩人", "c").beats[0].text
     bot.respond("你好", "c")
     assert "【吟遊詩人】" in llm.system
     llm.resp = "[吟遊詩人] 「♪」"
-    assert bot.respond("唱首歌", "c") == [Beat("吟遊詩人", "「♪」")]
+    assert bot.respond("唱首歌", "c").beats == [Beat("吟遊詩人", "「♪」")]
     llm.npc_name = "公主"
-    assert "已經有叫「公主」" in bot.respond("/addnpc 另一個公主", "c")[0].text
+    assert "已經有叫「公主」" in bot.respond("/addnpc 另一個公主", "c").beats[0].text
 
 
 def test_story_survives_restart(llm, mem, db):
@@ -307,20 +299,20 @@ def test_stories_and_switch_are_isolated(bot, llm, mem):
     bot.respond("/new 第一個", "c")
     bot.respond("故事一的事", "c")
     bot.respond("/new 第二個", "c")
-    assert plain(bot.respond("/memory", "c")) == ["還沒有記住的事"]
-    listing = bot.respond("/stories", "c")[0].text
+    assert plain(bot.respond("/memory", "c").beats) == ["還沒有記住的事"]
+    listing = bot.respond("/stories", "c").beats[0].text
     assert "　1." in listing and "▶2." in listing and "公主、宰相" in listing
-    assert "已切換" in bot.respond("/switch 1", "c")[0].text
-    assert plain(bot.respond("/memory", "c")) == ["故事記得：\n- 故事一的事"]
-    assert plain(bot.respond("/stories", "other")) == [NO_STORY]
+    assert "已切換" in bot.respond("/switch 1", "c").beats[0].text
+    assert plain(bot.respond("/memory", "c").beats) == ["故事記得：\n- 故事一的事"]
+    assert plain(bot.respond("/stories", "other").beats) == [NO_STORY]
 
 
 def test_failed_turns_are_not_saved(bot, llm, mem):
     bot.respond("/new 王城", "c")
     llm.err = RuntimeError("boom")
-    assert "暫時無法回應" in bot.respond("a", "c")[0].text
+    assert "暫時無法回應" in bot.respond("a", "c").beats[0].text
     llm.err = Refused()
-    assert "沒辦法寫" in bot.respond("b", "c")[0].text
+    assert "沒辦法寫" in bot.respond("b", "c").beats[0].text
     assert mem.store == {}
     llm.err = None
     bot.respond("c", "c")
@@ -365,15 +357,13 @@ def test_http_endpoints(tmp_path):
 
 
 def test_memory_waits_until_chat_is_idle(llm, mem, db):
-    import time
-
-    b = Bot(llm, StoryStore(db), mem, SyncExecutor(), history_turns=10, memory_delay=0.2)
+    timers = ManualTimers()
+    b = build_bot(llm, StoryStore(db), mem, delay=60, timer=timers)
     b.respond("/new 王城", "c")
     b.respond("一", "c")
-    time.sleep(0.1)
     b.respond("二", "c")
-    assert mem.store == {}  # 還在聊，先不整理
-    time.sleep(0.4)
+    assert mem.store == {} and len(timers.live) == 1  # 還在聊，先不整理；後一輪重新計時
+    timers.fire()
     assert list(mem.store.values()) == [["一", "二"]]  # 閒置後一次整理兩輪
 
 
@@ -399,14 +389,14 @@ def test_name_command_overrides_per_channel(llm, mem, db):
     b = make_bot(llm, mem, db)
     me = Player("1", "Kenny")
     b.respond("/new 王城", "c")
-    assert "叫「Kenny」" in b.respond("/name", "c", player=me)[0].text
-    assert "叫你「阿明」" in b.respond("/name 阿明", "c", player=me)[0].text
+    assert "叫「Kenny」" in b.respond("/name", "c", player=me).beats[0].text
+    assert "叫你「阿明」" in b.respond("/name 阿明", "c", player=me).beats[0].text
     b.respond("早安", "c", player=me)
     assert texts(llm.history)[-1] == "阿明：早安"
     # 別的頻道不受影響
-    assert "叫「Kenny」" in b.respond("/name", "other", player=me)[0].text
+    assert "叫「Kenny」" in b.respond("/name", "other", player=me).beats[0].text
     # 重啟後仍記得
     b2 = make_bot(llm, mem, db)
-    assert "叫「阿明」" in b2.respond("/name", "c", player=me)[0].text
-    assert "改回" in b2.respond("/name 重設", "c", player=me)[0].text
-    assert "叫「Kenny」" in b2.respond("/name", "c", player=me)[0].text
+    assert "叫「阿明」" in b2.respond("/name", "c", player=me).beats[0].text
+    assert "改回" in b2.respond("/name 重設", "c", player=me).beats[0].text
+    assert "叫「Kenny」" in b2.respond("/name", "c", player=me).beats[0].text

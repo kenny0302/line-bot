@@ -1,18 +1,17 @@
 import asyncio
 import logging
-from concurrent.futures import Future
 
 import httpx
 import pytest
 
 from line_bot import telegram_channel as tg
-from line_bot.bot import Bot
 from line_bot.config import Settings
 from line_bot.content import Character, Scenario
 from line_bot.memory import NullMemory
 from line_bot.store import StoryStore
 from line_bot.story import Beat
 from line_bot.telegram_channel import MAX_TEXT, Target, TelegramAPI, TelegramChannel, TelegramError
+from support import make_bot as build_bot
 
 REPLY = "[旁白] 夜深了。\n[久遠] 「學弟。」\n[凜] 「哼。」"
 PRIVATE = Target(42, None, True)
@@ -26,14 +25,6 @@ class StreamLLM:
     def stream(self, system, history):
         for i in range(0, len(REPLY), 4):
             yield REPLY[i : i + 4]
-
-
-class SyncExecutor:
-    def submit(self, fn, *args):
-        fn(*args)
-        f = Future()
-        f.set_result(None)
-        return f
 
 
 class FakeAPI:
@@ -65,7 +56,7 @@ class FakeAPI:
 
 def make(tmp_path, **kw):
     sc = Scenario("s", "測試", "", [Character("k", "久遠", description="x"), Character("r", "凜", description="y")], opening="[久遠] 開場")
-    bot = Bot(StreamLLM(), StoryStore(tmp_path / "s.db"), NullMemory(), SyncExecutor(), library=None)
+    bot = build_bot(StreamLLM(), StoryStore(tmp_path / "s.db"), NullMemory(), library=None)
     bot.library.scenarios.append(sc)
     api = FakeAPI()
     ch = TelegramChannel(bot, "token", api=api, private_interval=0, group_interval=0, **kw)
@@ -386,7 +377,7 @@ async def chat_once(ch, api, text="早安"):
     return list(range(before + 1, api.last_id + 1))
 
 
-def test_retry_retracts_the_previous_reply_before_sending_the_new_one(tmp_path):
+def test_retry_retracts_the_previous_reply_after_the_new_one_is_sent(tmp_path):
     ch, api = make(tmp_path)
 
     async def run():
@@ -399,8 +390,8 @@ def test_retry_retracts_the_previous_reply_before_sending_the_new_one(tmp_path):
     old, new = asyncio.run(run())
     assert len(old) == 3 and len(new) == 3
     steps = [(m, p.get("message_ids")) for m, p in api.calls if m in ("deleteMessages", "sendMessage")]
-    # 舊的三則先收回，新內容才送出
-    assert steps == [("deleteMessages", old), ("sendMessage", None), ("sendMessage", None), ("sendMessage", None)]
+    # 新內容完整送出後，才收回舊的三則
+    assert steps == [("sendMessage", None), ("sendMessage", None), ("sendMessage", None), ("deleteMessages", old)]
     assert api.deleted == [{"chat_id": 42, "message_ids": old}]
 
 
@@ -450,7 +441,45 @@ def test_failed_retry_retracts_nothing(tmp_path):
 
     asyncio.run(run())
     assert api.deleted == []
-    assert "暫時無法回應" in api.sent[-1]["text"]
+    assert "暫時無法回應" in api.sent[-2]["text"] and "原本那段回覆保留著" in api.sent[-1]["text"]
+
+
+class DropsMidStream:
+    """送出第一段後斷線。"""
+
+    def stream(self, system, history):
+        yield "[旁白] 雨停了。\n[久遠] 「你"
+        raise RuntimeError("connection reset")
+
+
+def test_interrupted_retry_retracts_the_partial_reply_and_keeps_the_old_one(tmp_path):
+    ch, api = make(tmp_path)
+
+    async def run():
+        await ch.handle(PRIVATE, "/play s", KENNY)
+        old = await chat_once(ch, api)
+        ch.bot.llm = DropsMidStream()
+        partial = await chat_once(ch, api, "/retry")
+        ch.bot.llm = StreamLLM()
+        await chat_once(ch, api, "/retry")
+        return old, partial
+
+    old, partial = asyncio.run(run())
+    # 半截的新段落收回；舊回覆留著，下一次 /retry 成功時才收回它
+    assert api.deleted == [{"chat_id": 42, "message_ids": partial[:1]}, {"chat_id": 42, "message_ids": old}]
+
+
+def test_interrupted_turn_retracts_what_was_already_sent(tmp_path):
+    ch, api = make(tmp_path)
+
+    async def run():
+        await ch.handle(PRIVATE, "/play s", KENNY)
+        ch.bot.llm = DropsMidStream()
+        return await chat_once(ch, api)
+
+    sent = asyncio.run(run())
+    assert api.deleted == [{"chat_id": 42, "message_ids": sent[:1]}]
+    assert "回覆中斷了" in api.sent[-1]["text"]
 
 
 def test_retry_with_nothing_to_regenerate_retracts_nothing(tmp_path):
@@ -496,7 +525,5 @@ def test_retry_after_restart_still_regenerates(tmp_path):
 
 def test_retract_splits_into_batches_of_100(tmp_path):
     ch, api = make(tmp_path)
-    ch._last_reply[PRIVATE.cid] = list(range(1, 151))
-    asyncio.run(ch._retract(PRIVATE))
+    asyncio.run(ch._delete(PRIVATE, list(range(1, 151))))
     assert [len(p["message_ids"]) for p in api.deleted] == [100, 50]
-    assert PRIVATE.cid not in ch._last_reply

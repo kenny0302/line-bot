@@ -1,14 +1,14 @@
 """/retry：對上一段回覆不滿意時重新生成。"""
 
-from concurrent.futures import Future
 
 import pytest
 
-from line_bot.bot import CONTINUE, NO_RETRY, NO_STORY, Bot
+from line_bot.bot import CONTINUE, NO_RETRY, NO_STORY, Kind, Reply
 from line_bot.content import Character, Scenario
 from line_bot.memory import NullMemory
 from line_bot.store import StoryStore
 from line_bot.story import Beat
+from support import make_bot as build_bot
 
 FIRST = "[旁白] 夜深了。\n[久遠] 「學弟。」"
 SECOND = "[旁白] 雨停了。\n[久遠] 「你回來了。」\n[凜] 「哼。」"
@@ -40,17 +40,9 @@ class RecordingMemory(NullMemory):
         self.added.append([m.text for m in messages])
 
 
-class SyncExecutor:
-    def submit(self, fn, *args):
-        fn(*args)
-        f = Future()
-        f.set_result(None)
-        return f
-
-
 def make(tmp_path, llm, memory=None):
     sc = Scenario("s", "測試", "", [Character("k", "久遠", description="x"), Character("r", "凜", description="y")], opening="[久遠] 開場")
-    b = Bot(llm, StoryStore(tmp_path / "s.db"), memory or NullMemory(), SyncExecutor())
+    b = build_bot(llm, StoryStore(tmp_path / "s.db"), memory or NullMemory())
     b.library.scenarios.append(sc)
     b.respond("/play s", "c")
     return b
@@ -67,7 +59,7 @@ def test_retry_replaces_the_last_reply_and_keeps_what_the_player_said(tmp_path):
     b.respond("早安", "c")
     assert saved(b) == ["[久遠] 開場", "早安", FIRST]
 
-    beats = b.respond("/retry", "c")
+    beats = b.respond("/retry", "c").beats
 
     assert beats == [Beat("旁白", "雨停了。"), Beat("久遠", "「你回來了。」"), Beat("凜", "「哼。」")]
     assert saved(b) == ["[久遠] 開場", "早安", SECOND]
@@ -99,58 +91,61 @@ def test_retry_can_be_repeated(tmp_path):
 
 
 def test_nothing_to_retry_before_the_first_turn(tmp_path):
-    called = []
     b = make(tmp_path, ScriptedLLM())
-    beats = b.respond("/retry", "c", on_replace=lambda: called.append(1))
+    reply = b.respond("/retry", "c")
     # 開場白不是對玩家的回覆，不能重新生成
-    assert beats == [Beat(None, NO_RETRY)] and called == []
+    assert reply == Reply([Beat(None, NO_RETRY)], Kind.NOTICE)
     assert saved(b) == ["[久遠] 開場"]
 
 
 def test_retry_without_a_story(tmp_path):
-    b = Bot(ScriptedLLM(), StoryStore(tmp_path / "s.db"), NullMemory(), SyncExecutor())
-    assert b.respond("/retry", "c") == [Beat(None, NO_STORY)]
+    b = build_bot(ScriptedLLM(), StoryStore(tmp_path / "s.db"), NullMemory())
+    assert b.respond("/retry", "c") == Reply([Beat(None, NO_STORY)], Kind.NOTICE)
 
 
 def test_failed_retry_keeps_the_old_reply(tmp_path):
-    called = []
     llm = ScriptedLLM(FIRST)
     b = make(tmp_path, llm)
     b.respond("早安", "c")
     llm.fail = RuntimeError("upstream down")
 
-    beats = b.respond("/retry", "c", emit=lambda beats: called.append(beats), on_replace=lambda: called.append("replace"))
+    reply = b.respond("/retry", "c", emit=lambda beats: None)
 
-    assert "暫時無法回應" in beats[0].text
-    # 沒有任何新內容送出：不通知平台收回舊訊息，故事裡也仍是舊回覆
-    assert called == [] and saved(b) == ["[久遠] 開場", "早安", FIRST]
+    assert reply.kind is Kind.FAILED
+    assert "暫時無法回應" in reply.beats[0].text and "原本那段回覆保留著" in reply.beats[-1].text
+    assert saved(b) == ["[久遠] 開場", "早安", FIRST]
 
 
-def test_on_replace_fires_once_before_the_first_new_beat(tmp_path):
-    events = []
-    b = make(tmp_path, ScriptedLLM(FIRST, SECOND))
+def test_retry_interrupted_mid_stream_keeps_the_old_reply(tmp_path):
+    class DropsAfterOneBeat(ScriptedLLM):
+        def stream(self, system, history):
+            if len(self.histories) == 0:
+                yield from super().stream(system, history)
+                return
+            self.histories.append([m.text for m in history])
+            yield "[旁白] 雨停了。\n[久遠] 「你"
+            raise RuntimeError("connection reset")
+
+    b = make(tmp_path, DropsAfterOneBeat(FIRST))
     b.respond("早安", "c")
+    emitted = []
 
-    rest = b.respond("/retry", "c", emit=lambda beats: events.append(beats[0].text), on_replace=lambda: events.append("replace"))
+    reply = b.respond("/retry", "c", emit=emitted.extend)
 
-    assert events == ["replace", "雨停了。", "「你回來了。」"]
-    assert rest == [Beat("凜", "「哼。」")]
+    # 已經送出一段新內容，但這輪沒有完成：平台要收回那段，故事仍是舊回覆
+    assert emitted == [Beat("旁白", "雨停了。")] and reply.kind is Kind.FAILED
+    assert saved(b) == ["[久遠] 開場", "早安", FIRST]
 
 
-def test_on_replace_fires_when_nothing_was_streamed(tmp_path):
-    events = []
+def test_successful_retry_says_it_replaces_the_last_reply(tmp_path):
     b = make(tmp_path, ScriptedLLM(FIRST, SECOND))
-    b.respond("早安", "c")
-    # 沒有 emit：整段一次回傳，平台要在送出前先收回舊的
-    b.respond("/retry", "c", on_replace=lambda: events.append("replace"))
-    assert events == ["replace"]
+    assert b.respond("早安", "c").kind is Kind.STORY
+    emitted = []
 
+    reply = b.respond("/retry", "c", emit=emitted.extend)
 
-def test_on_replace_is_not_used_for_ordinary_turns(tmp_path):
-    events = []
-    b = make(tmp_path, ScriptedLLM(FIRST))
-    b.respond("早安", "c", on_replace=lambda: events.append("replace"))
-    assert events == []
+    assert reply.kind is Kind.RETRY
+    assert [*emitted, *reply.beats] == [Beat("旁白", "雨停了。"), Beat("久遠", "「你回來了。」"), Beat("凜", "「哼。」")]
 
 
 def test_replaced_turn_is_memorized_again(tmp_path):
@@ -166,6 +161,22 @@ def test_replaced_turn_is_memorized_again(tmp_path):
     assert mem.added[-1] == ["早安", SECOND]
     s = b.stories.active("c")
     assert b.stories.unmemorized(s.id, 10) == []
+
+
+def test_retry_while_the_old_reply_is_being_memorized(tmp_path):
+    class SlowMemory(RecordingMemory):
+        def add(self, chat_id, story_id, messages):
+            super().add(chat_id, story_id, messages)
+            if len(self.added) == 1:
+                b.respond("/retry", "c")  # 抽取還在進行時，玩家按了 /retry
+
+    mem = SlowMemory()
+    b = make(tmp_path, ScriptedLLM(FIRST, SECOND), mem)
+    b.respond("早安", "c")
+
+    # 進行中的抽取結束後才倒回進度，新回覆不會被跳過
+    assert mem.added == [["[久遠] 開場", "早安", FIRST], ["早安", SECOND]]
+    assert b.stories.unmemorized(b.stories.active("c").id, 10) == []
 
 
 def test_rewind_memorized_never_moves_forward(tmp_path):

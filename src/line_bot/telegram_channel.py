@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 import httpx
 
-from .bot import COMMANDS, Bot, Player
+from .bot import COMMANDS, Bot, Kind, Player
 from .story import Beat
 
 log = logging.getLogger(__name__)
@@ -260,22 +260,24 @@ class TelegramChannel:
                 # 在工作執行緒裡呼叫：排進 event loop 並等它送完，維持段落順序
                 asyncio.run_coroutine_threadsafe(self.send(target, beats, story), loop).result()
 
-            def on_replace() -> None:
-                # /retry 的新內容送出前，先收回上一段
-                asyncio.run_coroutine_threadsafe(self._retract(target), loop).result()
-
             player = Player(str(user["id"]), display_name(user))
             typing = asyncio.create_task(self._typing(target))
             try:
-                rest = await loop.run_in_executor(
-                    None,
-                    lambda: self.bot.respond(text, target.cid, emit=emit, player=player, on_replace=on_replace),
+                reply = await loop.run_in_executor(
+                    None, lambda: self.bot.respond(text, target.cid, emit=emit, player=player)
                 )
             finally:
                 typing.cancel()
-            await self.send(target, rest, story)
-            # 以系統訊息收尾表示這輪沒完成（中斷、失敗）或只是指令回覆，不算一段可以被收回的劇情
-            if story and not any(beat.speaker is None for beat in rest):
+            if reply.kind is Kind.FAILED:
+                # 這輪沒有記錄：串流中已送出的半截段落也收回，畫面才和故事一致
+                await self._delete(target, story)
+                await self.send(target, reply.beats)
+                return
+            await self.send(target, reply.beats, story)
+            if reply.kind is Kind.RETRY:
+                # 新回覆完整送出後才收回被取代的那段
+                await self._delete(target, self._last_reply.pop(target.cid, []))
+            if reply.kind in (Kind.STORY, Kind.RETRY):
                 self._last_reply[target.cid] = story
         except Exception:
             log.exception("telegram handle failed")
@@ -298,9 +300,8 @@ class TelegramChannel:
                 if story is not None and beat.speaker is not None and message_id is not None:
                     story.append(message_id)
 
-    async def _retract(self, target: Target) -> None:
-        """收回這個故事空間最近一段劇情回覆。Telegram 只允許刪 48 小時內的訊息；刪不掉不影響新回覆。"""
-        ids = self._last_reply.pop(target.cid, [])
+    async def _delete(self, target: Target, ids: list[int]) -> None:
+        """收回訊息。Telegram 只允許刪 48 小時內的訊息；刪不掉不影響後續。"""
         for i in range(0, len(ids), DELETE_BATCH):
             try:
                 await self.api.call("deleteMessages", chat_id=target.chat, message_ids=ids[i : i + DELETE_BATCH])

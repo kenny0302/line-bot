@@ -1,6 +1,5 @@
 import asyncio
 import logging
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
@@ -8,6 +7,7 @@ from fastapi.responses import FileResponse
 
 from . import llm
 from .bot import Bot
+from .chronicle import Chronicler
 from .config import Settings
 from .content import Library
 from .memory import NullMemory
@@ -61,19 +61,19 @@ def create_app(settings: Settings | None = None, bot: Bot | None = None) -> Fast
             thinking=s.llm_thinking,
             max_parallel=s.llm_max_parallel,
         )
+        stories = StoryStore(s.data_dir / "story.db")
+        memory = build_memory(s, provider)
+        chronicler = Chronicler(provider, stories, memory, history_turns=s.history_turns, delay=s.memory_delay)
         bot = Bot(
             llm=provider,
-            stories=StoryStore(s.data_dir / "story.db"),
-            memory=build_memory(s, provider),
-            # 單一 worker：記憶寫入與摘要依序執行
-            background=ThreadPoolExecutor(max_workers=1, thread_name_prefix="after-turn"),
-            history_turns=s.history_turns,
+            stories=stories,
+            memory=memory,
+            chronicler=chronicler,
             library=Library.load(s.content_dir, avatar_dir),
             public_url=s.public_url,
-            memory_delay=s.memory_delay,
             avatar_dir=avatar_dir,
         )
-        bot.catch_up()
+        chronicler.catch_up()
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         # Discord（gateway）與 Telegram（long polling）都是主動連出去，與 FastAPI 共用同一個 event loop；
