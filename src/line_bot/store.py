@@ -137,6 +137,17 @@ class StoryStore:
                 [(story_id, m.role, m.text, now) for m in msgs],
             )
 
+    def count_messages(self, story_id: int) -> int:
+        with self._lock:
+            return self._db.execute("SELECT COUNT(*) FROM messages WHERE story_id = ?", (story_id,)).fetchone()[0]
+
+    def delete_story(self, story_id: int) -> None:
+        """刪除一個故事和它的所有對話；長期記憶在記憶層另外清。"""
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM messages WHERE story_id = ?", (story_id,))
+            self._db.execute("DELETE FROM active_story WHERE story_id = ?", (story_id,))
+            self._db.execute("DELETE FROM stories WHERE id = ?", (story_id,))
+
     def unsummarized(self, story: Story, limit: int) -> list[tuple[int, Message]]:
         """尚未併入前情提要的訊息，最多取最後 limit 則（舊到新）。"""
         with self._lock:

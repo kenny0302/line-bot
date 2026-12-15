@@ -17,6 +17,10 @@ class LongTermMemory(Protocol):
     def add(self, chat_id: str, story_id: int, messages: Sequence[Message]) -> None: ...
     def add_chapter(self, chat_id: str, story_id: int, text: str) -> None: ...
     def search_chapters(self, chat_id: str, story_id: int, query: str, limit: int = 2) -> list[str]: ...
+    def forget(self, chat_id: str, story_id: int) -> None:
+        """刪除這個故事的所有記憶與章節紀錄。"""
+        ...
+
     # list 要放最後：類別內在它之後的 list[str] 註記會指到這個方法
     def list(self, chat_id: str, story_id: int) -> list[str]: ...
 
@@ -32,6 +36,9 @@ class NullMemory:
         return []
 
     def add(self, chat_id: str, story_id: int, messages: Sequence[Message]) -> None:
+        pass
+
+    def forget(self, chat_id: str, story_id: int) -> None:
         pass
 
     def list(self, chat_id: str, story_id: int) -> list[str]:
@@ -126,6 +133,12 @@ class Mem0Memory:
     def search_chapters(self, chat_id: str, story_id: int, query: str, limit: int = 2) -> list[str]:
         with self._lock:
             return _texts(self._mem.search(query, top_k=limit, filters=self._chapter_scope(chat_id, story_id)))
+
+    def forget(self, chat_id: str, story_id: int) -> None:
+        with self._lock:
+            # 一般記憶與章節紀錄放在不同的 run_id，兩邊都要清
+            self._mem.delete_all(**self._scope(chat_id, story_id))
+            self._mem.delete_all(**self._chapter_scope(chat_id, story_id))
 
     def list(self, chat_id: str, story_id: int) -> list[str]:
         with self._lock:

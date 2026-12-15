@@ -25,6 +25,7 @@ HELP_TEXT = """沈浸式小說指令：
 /cast - 查看角色陣容
 /continue - 你暫不行動，讓角色們自己推進劇情
 /retry - 對上一段回覆不滿意，重新生成（你說的那句不變）
+/restart - 目前的故事從頭開始，並刪除舊的對話與記憶（會先請你確認）
 /recap - 前情提要
 /memory - 故事記住的事
 /stories - 所有故事
@@ -42,6 +43,8 @@ COMMANDS: dict[str, tuple[str, str | None]] = {
     "cast": ("角色陣容", None),
     "continue": ("你暫不行動，讓角色們推進劇情", None),
     "retry": ("對上一段回覆不滿意，重新生成", None),
+    # 沒有參數：選單點下去只會看到確認說明，要再輸入「/restart 確定」才會刪
+    "restart": ("目前的故事從頭開始，並刪除舊進度（會先確認）", None),
     "recap": ("前情提要", None),
     "memory": ("故事記住的事", None),
     "stories": ("這個頻道的所有故事", None),
@@ -53,6 +56,8 @@ COMMANDS: dict[str, tuple[str, str | None]] = {
 NO_STORY = "還沒有進行中的故事。用 /list 挑選劇本，或用「/new 構想」讓 AI 創作，例如：\n/new 我是迷路的旅人，森林裡住著傲嬌魔女和她的使魔黑貓"
 
 NO_RETRY = "沒有可以重新生成的回覆：要先有一輪對話（開場白不能重新生成）"
+# /restart 會刪資料，要明確輸入其中一個字才執行
+RESTART_WORDS = ("確定", "confirm", "yes")
 
 MAX_PLAYER_NAME = 20
 STORY_START = "（故事開始）"
@@ -184,6 +189,8 @@ class Bot:
                 return self.chat(CONTINUE, chat_id, emit)
             case "/retry" | "/regen" | "/reroll":
                 return self.regenerate(chat_id, emit, on_replace)
+            case "/restart":
+                return self.restart(chat_id, arg)
             case "/recap":
                 s = self.stories.active(chat_id)
                 if not s:
@@ -242,6 +249,43 @@ class Bot:
         if sc.user_role:
             intro += f"\n你的身分：{sc.user_role}"
         return [sys(intro), *st.parse_script(card["opening_scene"], st.names(card))]
+
+    def restart(self, chat_id: str, arg: str) -> list[Beat]:
+        """目前的故事用同一份設定從頭開始；舊的那份（對話、提要、長期記憶）整個刪除。"""
+        with self._locks[chat_id]:
+            old = self.stories.active(chat_id)
+            if not old:
+                return [sys(NO_STORY)]
+            if arg.lower() not in RESTART_WORDS:
+                return [
+                    sys(
+                        f"這會讓《{old.title}》從頭開始：目前的 {self.stories.count_messages(old.id)} 則對話、"
+                        "前情提要和記憶都會刪除，無法復原。\n"
+                        "確定的話請輸入：/restart 確定\n"
+                        "（想保留這份進度，改用 /play 或 /new 另開一個故事，之後可用 /switch 切回來）"
+                    )
+                ]
+            with self._pending_lock:
+                if timer := self._timers.pop((chat_id, old.id), None):
+                    timer.cancel()
+            # 用故事目前的設定（含 /addnpc 加入的角色）。先建新的再刪舊的，id 不會被重用
+            card = old.card
+            s = self.stories.create_story(chat_id, old.title, card)
+            if card["opening_scene"]:
+                self.stories.add_messages(s.id, Message("assistant", card["opening_scene"]))
+            self.stories.delete_story(old.id)
+        # 排在背景佇列裡：若舊故事還有記憶整理在跑，等它結束才清，不會清完又被寫回去
+        self.background.submit(self._forget, chat_id, old.id)
+        intro = f"《{s.title}》重新開始，先前的進度已刪除\n登場角色：{'、'.join(st.names(card))}"
+        if card.get("user_role"):
+            intro += f"\n你的身分：{card['user_role']}"
+        return [sys(intro), *st.parse_script(card["opening_scene"], st.names(card))]
+
+    def _forget(self, chat_id: str, story_id: int) -> None:
+        try:
+            self.memory.forget(chat_id, story_id)
+        except Exception:
+            log.exception("memory forget failed")
 
     def icons(self, chat_id: str) -> dict[str, str]:
         """角色名 → 頭像網址；沒有頭像的角色（含旁白）用依名字產生的圖案頭像。"""
@@ -483,6 +527,9 @@ class Bot:
 
     def _maybe_summarize(self, story_id: int) -> None:
         s = self.stories.get(story_id)
+        if not s:
+            # 排進佇列之後故事被刪了（/restart）
+            return
         n = self.stories.count_unsummarized(s)
         msgs = self.stories.unsummarized(s, limit=n)
         retain = self.keep
