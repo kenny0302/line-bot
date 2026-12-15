@@ -6,9 +6,10 @@ import json
 import sqlite3
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+from .card import Card
 from .llm import Message
 
 _SCHEMA = """
@@ -49,7 +50,7 @@ class Story:
     id: int
     chat_id: str
     title: str
-    card: dict
+    card: Card
     summary: str
     summarized_upto: int
     # 已整理進長期記憶的最後一則訊息 id
@@ -81,22 +82,42 @@ class StoryStore:
     def _story(self, row) -> Story | None:
         if row is None:
             return None
-        from .story import normalize_card
-
-        return Story(row[0], row[1], row[2], normalize_card(json.loads(row[3])), row[4], row[5], row[6])
+        return Story(row[0], row[1], row[2], Card.from_dict(json.loads(row[3])), row[4], row[5], row[6])
 
     _COLS = "id, chat_id, title, card, summary, summarized_upto, memorized_upto"
 
-    def create_story(self, chat_id: str, title: str, card: dict) -> Story:
-        with self._lock, self._db:
-            cur = self._db.execute(
-                "INSERT INTO stories (chat_id, title, card, created_at) VALUES (?, ?, ?, ?)",
-                (chat_id, title, json.dumps(card, ensure_ascii=False), time.time()),
-            )
+    def _insert_story(self, chat_id: str, title: str, card: Card) -> int:
+        """在目前的交易裡建立故事、設為進行中、寫入開場白；呼叫端要持有 _lock 並開好交易。"""
+        now = time.time()
+        story_id = self._db.execute(
+            "INSERT INTO stories (chat_id, title, card, created_at) VALUES (?, ?, ?, ?)",
+            (chat_id, title, json.dumps(card.to_dict(), ensure_ascii=False), now),
+        ).lastrowid
+        self._db.execute("INSERT OR REPLACE INTO active_story (chat_id, story_id) VALUES (?, ?)", (chat_id, story_id))
+        if card.opening_scene:
             self._db.execute(
-                "INSERT OR REPLACE INTO active_story (chat_id, story_id) VALUES (?, ?)", (chat_id, cur.lastrowid)
+                "INSERT INTO messages (story_id, role, text, created_at) VALUES (?, 'assistant', ?, ?)",
+                (story_id, card.opening_scene, now),
             )
-        return self.get(cur.lastrowid)
+        return story_id
+
+    def start(self, chat_id: str, card: Card) -> Story:
+        """開一個新故事並設為這個聊天空間進行中的故事；開場白算第一則訊息。"""
+        with self._lock, self._db:
+            story_id = self._insert_story(chat_id, card.title, card)
+        return self.get(story_id)
+
+    def restart(self, story: Story) -> Story:
+        """用同一份設定開新故事，並刪除舊的那份與它的所有對話；兩件事在同一個交易裡完成。
+        先建新的再刪舊的，id 不會被重用。長期記憶在記憶層另外清。"""
+        # 早期 /new 的設定可能沒有標題（標題只存在 title 欄位），重開時補上
+        card = replace(story.card, title=story.card.title or story.title)
+        with self._lock, self._db:
+            story_id = self._insert_story(story.chat_id, story.title, card)
+            self._db.execute("DELETE FROM messages WHERE story_id = ?", (story.id,))
+            self._db.execute("DELETE FROM active_story WHERE story_id = ?", (story.id,))
+            self._db.execute("DELETE FROM stories WHERE id = ?", (story.id,))
+        return self.get(story_id)
 
     def get(self, story_id: int) -> Story | None:
         with self._lock:
@@ -129,31 +150,43 @@ class StoryStore:
             )
         return story
 
-    def add_messages(self, story_id: int, *msgs: Message) -> None:
+    def record_turn(self, story_id: int, said: str, answer: str) -> None:
+        """存下一輪：玩家的話與回覆。"""
         now = time.time()
         with self._lock, self._db:
             self._db.executemany(
                 "INSERT INTO messages (story_id, role, text, created_at) VALUES (?, ?, ?, ?)",
-                [(story_id, m.role, m.text, now) for m in msgs],
+                [(story_id, "user", said, now), (story_id, "assistant", answer, now)],
             )
 
     def count_messages(self, story_id: int) -> int:
         with self._lock:
             return self._db.execute("SELECT COUNT(*) FROM messages WHERE story_id = ?", (story_id,)).fetchone()[0]
 
-    def delete_story(self, story_id: int) -> None:
-        """刪除一個故事和它的所有對話；長期記憶在記憶層另外清。"""
-        with self._lock, self._db:
-            self._db.execute("DELETE FROM messages WHERE story_id = ?", (story_id,))
-            self._db.execute("DELETE FROM active_story WHERE story_id = ?", (story_id,))
-            self._db.execute("DELETE FROM stories WHERE id = ?", (story_id,))
+    def active_with_recent(self, chat_id: str, limit: int) -> tuple[Story | None, list[tuple[int, Message]]]:
+        """進行中的故事，與它還沒併入前情提要的最後 limit 則訊息（舊到新）。
+        兩者在同一個時間點讀出：背景剛好更新前情提要時，提要與近期訊息不會錯開而漏掉一段。"""
+        with self._lock:
+            row = self._db.execute(
+                f"SELECT {', '.join('s.' + c for c in self._COLS.split(', '))} FROM stories s "
+                "JOIN active_story a ON a.story_id = s.id WHERE a.chat_id = ?",
+                (chat_id,),
+            ).fetchone()
+            if row is None:
+                return None, []
+            rows = self._db.execute(
+                "SELECT id, role, text FROM messages WHERE story_id = ? AND id > ? ORDER BY id DESC LIMIT ?",
+                (row[0], row[5], limit),
+            ).fetchall()
+        return self._story(row), [(r[0], Message(r[1], r[2])) for r in reversed(rows)]
 
-    def unsummarized(self, story: Story, limit: int | None = None) -> list[tuple[int, Message]]:
+    def unsummarized(self, story_id: int, limit: int | None = None) -> list[tuple[int, Message]]:
         """尚未併入前情提要的訊息，最多取最後 limit 則（舊到新）；沒給 limit 就全部。"""
         with self._lock:
             rows = self._db.execute(
-                "SELECT id, role, text FROM messages WHERE story_id = ? AND id > ? ORDER BY id DESC LIMIT ?",
-                (story.id, story.summarized_upto, -1 if limit is None else limit),
+                "SELECT m.id, m.role, m.text FROM messages m JOIN stories s ON s.id = m.story_id "
+                "WHERE m.story_id = ? AND m.id > s.summarized_upto ORDER BY m.id DESC LIMIT ?",
+                (story_id, -1 if limit is None else limit),
             ).fetchall()
         return [(r[0], Message(r[1], r[2])) for r in reversed(rows)]
 
@@ -184,7 +217,7 @@ class StoryStore:
                 "UPDATE stories SET memorized_upto = MIN(memorized_upto, ?) WHERE id = ?", (upto, story_id)
             )
 
-    def replace_message(self, message_id: int, text: str) -> None:
+    def replace_reply(self, message_id: int, text: str) -> None:
         """原地改寫一則訊息（重新生成的回覆），id 與順序不變。"""
         with self._lock, self._db:
             self._db.execute(
@@ -200,10 +233,10 @@ class StoryStore:
             ).fetchall()
         return [(r[0], r[1]) for r in rows]
 
-    def update_card(self, story_id: int, card: dict) -> None:
+    def update_card(self, story_id: int, card: Card) -> None:
         with self._lock, self._db:
             self._db.execute(
-                "UPDATE stories SET card = ? WHERE id = ?", (json.dumps(card, ensure_ascii=False), story_id)
+                "UPDATE stories SET card = ? WHERE id = ?", (json.dumps(card.to_dict(), ensure_ascii=False), story_id)
             )
 
     def player_name(self, chat_id: str, user_id: str) -> str | None:

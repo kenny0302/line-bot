@@ -120,7 +120,7 @@ def test_passes_display_name_and_separates_chats(tmp_path):
 
     asyncio.run(run())
     s = ch.bot.stories.active("telegram:42")
-    assert [m.text for _, m in ch.bot.stories.unsummarized(s, 10)][-2] == "kenny：早安"
+    assert [m.text for _, m in ch.bot.stories.unsummarized(s.id, 10)][-2] == "kenny：早安"
     assert ch.bot.stories.active("telegram:43") is None
 
 
@@ -175,7 +175,7 @@ def test_avatar_is_not_supported(tmp_path):
     update = message("", photo=[{"file_id": "x"}], caption="/avatar 凜")
     del update["message"]["text"]
     asyncio.run(ch.on_update(update))
-    assert "Telegram" in api.sent[0]["text"]
+    assert api.sent[0]["text"] == "這個指令只在 Discord 有效"
 
 
 def test_name_reset_does_not_mention_discord(tmp_path):
@@ -516,7 +516,7 @@ def test_retry_after_restart_still_regenerates(tmp_path):
     async def run():
         await ch.handle(PRIVATE, "/play s", KENNY)
         await chat_once(ch, api)
-        ch._last_reply.clear()  # 重啟後不記得舊訊息的 id
+        ch.session._last_reply.clear()  # 重啟後不記得舊訊息的 id
         return await chat_once(ch, api, "/retry")
 
     new = asyncio.run(run())
@@ -525,5 +525,55 @@ def test_retry_after_restart_still_regenerates(tmp_path):
 
 def test_retract_splits_into_batches_of_100(tmp_path):
     ch, api = make(tmp_path)
-    asyncio.run(ch._delete(PRIVATE, list(range(1, 151))))
+    asyncio.run(ch.delete(PRIVATE, list(range(1, 151))))
     assert [len(p["message_ids"]) for p in api.deleted] == [100, 50]
+
+
+def test_retry_after_switching_stories_retracts_only_that_storys_reply(tmp_path):
+    ch, api = make(tmp_path)
+
+    async def run():
+        await ch.handle(PRIVATE, "/play s", KENNY)
+        a = await chat_once(ch, api)
+        await ch.handle(PRIVATE, "/play s", KENNY)  # 另開故事 B
+        await chat_once(ch, api)
+        await ch.handle(PRIVATE, "/switch 1", KENNY)
+        api.calls.clear()
+        await chat_once(ch, api, "/retry")
+        return a
+
+    a = asyncio.run(run())
+    # 重新生成的是故事 A，收回的也只能是 A 的那段
+    assert api.deleted == [{"chat_id": 42, "message_ids": a}]
+
+
+def test_send_failure_mid_stream_still_retracts_what_went_out(tmp_path):
+    ch, api = make(tmp_path)
+    original = api.call
+    failed = []
+
+    async def flaky(method, **params):
+        # 第一段拆成兩則，第二則送不出去（例如連線中斷）
+        if method == "sendMessage" and api.last_id == 101 and not failed:
+            failed.append(1)
+            raise TelegramError(0, "ConnectError")
+        return await original(method, **params)
+
+    class LongFirstBeat(StreamLLM):
+        def stream(self, system, history):
+            yield "[旁白] " + "長" * (MAX_TEXT + 10) + "\n[久遠] 「"
+            yield "學弟。」"
+
+    async def run():
+        await ch.handle(PRIVATE, "/play s", KENNY)
+        api.calls.clear()
+        api.last_id = 100
+        ch.bot.llm = LongFirstBeat()
+        api.call = flaky
+        await ch.handle(PRIVATE, "早安", KENNY)
+
+    asyncio.run(run())
+    # 已送出的那則（101）收回；不重跑一次 LLM 再送一遍，這輪也不記錄
+    assert api.deleted == [{"chat_id": 42, "message_ids": [101]}]
+    assert "回覆中斷了" in api.sent[-1]["text"] and len(api.sent) == 2
+    assert ch.bot.stories.unsummarized(ch.bot.stories.active(PRIVATE.cid).id)[-1][1].text == "[久遠] 開場"

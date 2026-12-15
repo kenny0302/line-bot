@@ -6,7 +6,8 @@ import logging
 import discord
 from discord import app_commands
 
-from .bot import COMMANDS, Bot, Player
+from .bot import Bot, Player, menu
+from .session import ChannelSession
 from .story import Beat
 
 log = logging.getLogger(__name__)
@@ -21,11 +22,17 @@ def chat_id(channel: discord.abc.Messageable) -> str:
     return f"discord:{channel.id}"
 
 
+def player(user: discord.abc.User) -> Player:
+    return Player(str(user.id), user.display_name)
+
+
 def split_beats(beats: list[Beat]) -> list[Beat]:
     return [Beat(b.speaker, b.text[i : i + MAX_TEXT]) for b in beats for i in range(0, max(len(b.text), 1), MAX_TEXT)]
 
 
 class DiscordChannel:
+    name = "discord"
+
     def __init__(
         self,
         bot: Bot,
@@ -39,6 +46,7 @@ class DiscordChannel:
         self.allowed_users = allowed_users
         self.allowed_guilds = allowed_guilds
         self._webhooks: dict[int, discord.Webhook] = {}
+        self.session = ChannelSession(bot, self)
         self._build()
 
     def _build(self) -> None:
@@ -101,8 +109,8 @@ class DiscordChannel:
             await interaction.delete_original_response()
 
         # 斜線指令：對應到同名的文字指令
-        for name, (desc, arg) in COMMANDS.items():
-            tree.add_command(self._slash(name, desc, arg))
+        for command in menu("discord"):
+            tree.add_command(self._slash(command.name, command.menu, command.arg))
 
     def _slash(self, name: str, desc: str, arg: str | None) -> app_commands.Command:
         async def run(interaction: discord.Interaction, value: str = ""):
@@ -129,50 +137,38 @@ class DiscordChannel:
         except discord.HTTPException:
             log.exception("sync commands to %s failed", guild.name)
 
-    def permitted(self, channel, user: discord.abc.User) -> bool:
+    async def handle(self, channel, text: str, user: discord.abc.User) -> None:
+        await self.session.handle(channel, text, player(user))
+
+    # --- Platform：給 ChannelSession 用 ---
+
+    def chat_id(self, channel) -> str:
+        return chat_id(channel)
+
+    def is_private(self, channel) -> bool:
+        # 私訊沒有伺服器
+        return getattr(channel, "guild", None) is None
+
+    def permitted(self, channel, player: Player) -> bool:
+        # 有設定任一份名單時，只有名單內的使用者、或名單內伺服器裡的人能用；兩份都空表示不限制
         if not self.allowed_users and not self.allowed_guilds:
             return True
-        # 私訊沒有伺服器，只看使用者名單
         guild = getattr(channel, "guild", None)
-        return user.id in self.allowed_users or (guild is not None and guild.id in self.allowed_guilds)
+        return int(player.id) in self.allowed_users or (guild is not None and guild.id in self.allowed_guilds)
 
-    async def _gate(self, channel, user: discord.abc.User) -> bool:
-        """所有入口（文字訊息、斜線指令、/avatar）都先過這裡；不在名單內回傳 False。"""
-        if self.permitted(channel, user):
-            return True
-        log.info("discord: 拒絕不在名單內的使用者 id=%s", user.id)
-        # 私訊回覆對方的 ID，方便本人加進名單；伺服器裡不出聲
-        if getattr(channel, "guild", None) is None:
+    def typing(self, channel):
+        return channel.typing()
+
+    async def delete(self, channel, messages: list) -> None:
+        """收回 bot 與 webhook 自己發的訊息，不需要額外權限。"""
+        for message in messages:
             try:
-                await channel.send(f"這個 bot 只開放給指定的使用者。\n你的 ID：{user.id}")
-            except discord.HTTPException:
-                log.warning("discord refuse failed", exc_info=True)
-        return False
-
-    async def handle(self, channel, text: str, user: discord.abc.User) -> None:
-        if not await self._gate(channel, user):
-            return
-        cid = chat_id(channel)
-        if text.lower() == "/me":
-            await channel.send(f"名稱：{user.display_name}\nID：{user.id}")
-            return
-        loop = asyncio.get_running_loop()
-
-        def emit(beats: list[Beat]) -> None:
-            # 在工作執行緒裡呼叫：排進 event loop 並等它送完，維持段落順序
-            asyncio.run_coroutine_threadsafe(self.send(channel, beats, cid), loop).result()
-
-        try:
-            async with channel.typing():
-                reply = await loop.run_in_executor(
-                    None, lambda: self.bot.respond(text, cid, emit=emit, player=Player(str(user.id), user.display_name))
-                )
-            await self.send(channel, reply.beats, cid)
-        except Exception:
-            log.exception("discord handle failed")
+                await message.delete()
+            except discord.HTTPException as e:
+                log.warning("discord retract failed: %s", e)
 
     async def avatar(self, channel, name: str, attachments: list[discord.Attachment], user: discord.abc.User) -> None:
-        if not await self._gate(channel, user):
+        if not await self.session.admit(channel, player(user)):
             return
         images = [a for a in attachments if (a.content_type or "").startswith("image/")]
         if not name or not images:
@@ -185,26 +181,31 @@ class DiscordChannel:
         result = await asyncio.get_running_loop().run_in_executor(None, self.bot.set_avatar, chat_id(channel), name, data)
         await channel.send(result)
 
-    async def send(self, channel, beats: list[Beat], cid: str) -> None:
+    async def send(self, channel, beats: list[Beat], sent: list | None = None) -> None:
+        """送出段落；有給 sent 時，每送出一則就把訊息記進去（之後可以 delete）。"""
         if not beats:
             return
-        icons = self.bot.icons(cid)
+        sent = [] if sent is None else sent
+        icons = self.bot.icons(chat_id(channel))
         for beat in split_beats(beats):
             if not beat.speaker:
-                await channel.send(beat.text)
+                sent.append(await channel.send(beat.text))
                 continue
             webhook = await self._webhook(channel)
             if webhook is None:
                 # 私訊沒有 webhook：用粗體名字標示說話者
-                await channel.send(f"**{beat.speaker}**\n{beat.text}"[:MAX_TEXT])
+                sent.append(await channel.send(f"**{beat.speaker}**\n{beat.text}"[:MAX_TEXT]))
                 continue
             kwargs = {"thread": channel} if isinstance(channel, discord.Thread) else {}
-            await webhook.send(
-                beat.text,
-                username=beat.speaker[:MAX_NAME],
-                avatar_url=icons.get(beat.speaker),
-                allowed_mentions=discord.AllowedMentions.none(),
-                **kwargs,
+            sent.append(
+                await webhook.send(
+                    beat.text,
+                    username=beat.speaker[:MAX_NAME],
+                    avatar_url=icons.get(beat.speaker),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                    wait=True,
+                    **kwargs,
+                )
             )
 
     async def _webhook(self, channel) -> discord.Webhook | None:

@@ -2,13 +2,14 @@ import hashlib
 import logging
 import threading
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import Callable
 
 from . import story as st
 from .avatars import MAX_PIXELS, ImageTooLarge, identicon, square_png
+from .card import Card
 from .chronicle import Chronicler, estimate_tokens
 from .content import Library
 from .llm import Message, Provider, Refused
@@ -17,42 +18,6 @@ from .store import StoryStore
 from .story import Beat
 
 log = logging.getLogger(__name__)
-
-HELP_TEXT = """沈浸式小說指令：
-/list - 劇本列表
-/play 編號 - 開始劇本
-/new 構想 - 開新故事，可描述多位角色，例如「/new 我是新來的騎士，傲嬌公主和她腹黑的宰相」
-/addnpc 構想 - 在目前故事加入新角色
-/cast - 查看角色陣容
-/continue - 你暫不行動，讓角色們自己推進劇情
-/retry - 對上一段回覆不滿意，重新生成（你說的那句不變）
-/restart - 目前的故事從頭開始，並刪除舊的對話與記憶（會先請你確認）
-/recap - 前情提要
-/memory - 故事記住的事
-/stories - 所有故事
-/switch 編號 - 切換故事
-/avatar 角色名（附圖片）- 換角色頭像（僅 Discord）
-/name 名字 - 設定你在這個頻道故事裡的名字（/name 重設 改回原本的顯示名稱）
-直接打字就是你在故事中的行動或對白；「@角色名 …」對特定角色說話；「（OOC: …）」跟作者場外對話。"""
-
-# 各平台註冊的指令：名稱 → （說明、參數名稱）；都對應到同名的文字指令
-COMMANDS: dict[str, tuple[str, str | None]] = {
-    "list": ("劇本列表", None),
-    "play": ("開始劇本", "編號"),
-    "new": ("讓 AI 依構想開新故事", "構想"),
-    "addnpc": ("在目前故事加入新角色", "構想"),
-    "cast": ("角色陣容", None),
-    "continue": ("你暫不行動，讓角色們推進劇情", None),
-    "retry": ("對上一段回覆不滿意，重新生成", None),
-    # 沒有參數：選單點下去只會看到確認說明，要再輸入「/restart 確定」才會刪
-    "restart": ("目前的故事從頭開始，並刪除舊進度（會先確認）", None),
-    "recap": ("前情提要", None),
-    "memory": ("故事記住的事", None),
-    "stories": ("這個頻道的所有故事", None),
-    "switch": ("切換故事", "編號"),
-    "name": ("設定你在這個頻道故事裡的名字（重設：改回原本的顯示名稱）", "名字"),
-    "help": ("指令說明", None),
-}
 
 NO_STORY = "還沒有進行中的故事。用 /list 挑選劇本，或用「/new 構想」讓 AI 創作，例如：\n/new 我是迷路的旅人，森林裡住著傲嬌魔女和她的使魔黑貓"
 
@@ -98,6 +63,41 @@ class Kind(Enum):
 class Reply:
     beats: list[Beat]
     kind: Kind = Kind.NOTICE
+    # story、retry 時是那段回覆所屬的故事；平台以它區分同一個聊天空間裡不同故事的回覆
+    story_id: int | None = None
+
+
+def notice(text: str) -> Reply:
+    return Reply([sys(text)])
+
+
+@dataclass(frozen=True)
+class Request:
+    """一則指令：發生在哪個故事空間、指令後面的參數、誰說的、串流用的 emit。"""
+
+    chat_id: str
+    arg: str
+    player: "Player | None" = None
+    emit: Callable[[list[Beat]], None] | None = None
+
+    @property
+    def platform(self) -> str:
+        # chat_id 的前綴就是平台：discord:123、telegram:456
+        return self.chat_id.partition(":")[0]
+
+
+@dataclass(frozen=True)
+class Command:
+    """一個指令。menu 是平台指令選單的短說明，help 是 /help 裡的說明；None 表示不列出。"""
+
+    name: str
+    handler: Callable[["Bot", Request], Reply] | None
+    menu: str | None = None
+    help: str | None = None
+    arg: str | None = None
+    aliases: tuple[str, ...] = ()
+    # 只在這些平台有效；None 表示全部。handler 為 None 的由平台自己處理（例如 Discord 的 /avatar 要附圖）
+    platforms: frozenset[str] | None = None
 
 
 def fit_history(system: str, history: list[Message], budget: int | None) -> list[Message]:
@@ -163,66 +163,30 @@ class Bot:
         player: Player | None = None,
     ) -> Reply:
         """回傳尚未送出的段落；有 emit 時串流生成，每段寫好就先透過 emit 送出。"""
-        cmd, _, arg = text.partition(" ")
-        arg = arg.strip()
-        match cmd.lower():
-            case "/help" | "help" | "說明":
-                return Reply([sys(HELP_TEXT)])
-            case "/ping":
-                return Reply([sys("pong")])
-            case "/list":
-                return Reply([sys(self._list_scenarios())])
-            case "/play":
-                return Reply(self.play(chat_id, arg))
-            case "/new":
-                return Reply(self.new_story(chat_id, arg))
-            case "/addnpc":
-                return Reply([sys(self.add_npc(chat_id, arg))])
-            case "/cast" | "/character":
-                s = self.stories.active(chat_id)
-                # 陣容不顯示秘密，保留懸念
-                return Reply([sys(f"《{s.title}》\n{st.render_card(s.card, full=False)}") if s else sys(NO_STORY)])
-            case "/continue" | "/next":
-                return self.chat(CONTINUE, chat_id, emit)
-            case "/retry" | "/regen" | "/reroll":
-                return self.regenerate(chat_id, emit)
-            case "/restart":
-                return Reply(self.restart(chat_id, arg))
-            case "/recap":
-                s = self.stories.active(chat_id)
-                if not s:
-                    return Reply([sys(NO_STORY)])
-                return Reply([sys(f"《{s.title}》前情提要：\n{s.summary}" if s.summary else "劇情還不長，還沒有前情提要")])
-            case "/memory":
-                s = self.stories.active(chat_id)
-                if not s:
-                    return Reply([sys(NO_STORY)])
-                items = self.memory.list(chat_id, s.id)
-                return Reply([sys("故事記得：\n" + "\n".join(f"- {m}" for m in items) if items else "還沒有記住的事")])
-            case "/stories":
-                return Reply([sys(self._list_stories(chat_id))])
-            case "/switch":
-                return Reply([sys(self._switch(chat_id, arg))])
-            case "/name":
-                return Reply([sys(self._name(chat_id, player, arg))])
-        return self.chat(text, chat_id, emit, self.player_name(chat_id, player))
+        head, _, arg = text.partition(" ")
+        cmd = ALIASES.get(head.lower())
+        if cmd is None:
+            return self.chat(text, chat_id, emit, self.player_name(chat_id, player))
+        req = Request(chat_id, arg.strip(), player, emit)
+        if cmd.handler is None or (cmd.platforms and req.platform not in cmd.platforms):
+            where = "、".join(PLATFORM_NAMES.get(p, p) for p in sorted(cmd.platforms or ()))
+            return notice(f"這個指令只在 {where} 有效")
+        return cmd.handler(self, req)
 
     def new_story(self, chat_id: str, idea: str) -> list[Beat]:
         if not idea:
             return [sys("請在 /new 後面描述想要的故事與角色，例如：\n/new 我是新來的騎士，傲嬌公主和她腹黑的宰相")]
         with self._locks[chat_id]:
             try:
-                card = st.create_card(self.llm, idea)
+                card = Card.from_dict(st.create_card(self.llm, idea))
             except Refused:
                 return [sys("抱歉，這個設定我沒辦法寫")]
             except Exception:
                 log.exception("create card failed")
                 return [sys("建立故事失敗，請稍後再試")]
-            s = self.stories.create_story(chat_id, card.get("title") or "未命名", card)
-            self.stories.add_messages(s.id, Message("assistant", card["opening_scene"]))
-        cast = "、".join(st.names(card))
-        intro = f"《{s.title}》\n登場角色：{cast}\n你的身分：{card['user_role']}\n\n（/cast 查看角色陣容）"
-        return [sys(intro), *st.parse_script(card["opening_scene"], st.names(card))]
+            card = replace(card, title=card.title or "未命名")
+            self.stories.start(chat_id, card)
+        return [sys(card.intro("開始")), *card.opening_beats()]
 
     def _list_scenarios(self) -> str:
         if not self.library.scenarios:
@@ -239,13 +203,8 @@ class Bot:
             return [sys("找不到這個劇本，用 /list 查看編號")]
         card = sc.to_card()
         with self._locks[chat_id]:
-            s = self.stories.create_story(chat_id, sc.title, card)
-            if card["opening_scene"]:
-                self.stories.add_messages(s.id, Message("assistant", card["opening_scene"]))
-        intro = f"《{sc.title}》開始\n登場角色：{'、'.join(st.names(card))}"
-        if sc.user_role:
-            intro += f"\n你的身分：{sc.user_role}"
-        return [sys(intro), *st.parse_script(card["opening_scene"], st.names(card))]
+            self.stories.start(chat_id, card)
+        return [sys(card.intro("開始")), *card.opening_beats()]
 
     def restart(self, chat_id: str, arg: str) -> list[Beat]:
         """目前的故事用同一份設定從頭開始；舊的那份（對話、提要、長期記憶）整個刪除。"""
@@ -262,24 +221,17 @@ class Bot:
                         "（想保留這份進度，改用 /play 或 /new 另開一個故事，之後可用 /switch 切回來）"
                     )
                 ]
-            # 用故事目前的設定（含 /addnpc 加入的角色）。先建新的再刪舊的，id 不會被重用
-            card = old.card
-            s = self.stories.create_story(chat_id, old.title, card)
-            if card["opening_scene"]:
-                self.stories.add_messages(s.id, Message("assistant", card["opening_scene"]))
-            self.stories.delete_story(old.id)
+            # 用故事目前的設定（含 /addnpc 加入的角色）
+            card = self.stories.restart(old).card
         self.chronicler.forget(chat_id, old.id)
-        intro = f"《{s.title}》重新開始，先前的進度已刪除\n登場角色：{'、'.join(st.names(card))}"
-        if card.get("user_role"):
-            intro += f"\n你的身分：{card['user_role']}"
-        return [sys(intro), *st.parse_script(card["opening_scene"], st.names(card))]
+        return [sys(card.intro("重新開始，先前的進度已刪除")), *card.opening_beats()]
 
     def icons(self, chat_id: str) -> dict[str, str]:
         """角色名 → 頭像網址；沒有頭像的角色（含旁白）用依名字產生的圖案頭像。"""
         s = self.stories.active(chat_id)
         if not s or not self.public_url.startswith("https://"):
             return {}
-        files = {n["name"]: n.get("avatar", "") for n in s.card["cast"]}
+        files = s.card.avatars()
         files.setdefault(st.NARRATOR, "")
         if self.avatar_dir:
             files = {name: f or identicon(name, self.avatar_dir) for name, f in files.items()}
@@ -293,8 +245,8 @@ class Bot:
             s = self.stories.active(chat_id)
             if not s:
                 return NO_STORY
-            if name not in st.names(s.card):
-                return f"這個故事沒有「{name}」，目前角色：{'、'.join(st.names(s.card))}"
+            if name not in s.card.names():
+                return f"這個故事沒有「{name}」，目前角色：{'、'.join(s.card.names())}"
             filename = f"story{s.id}-{hashlib.sha256(image).hexdigest()[:12]}.png"
             try:
                 square_png(image, self.avatar_dir / filename)
@@ -302,8 +254,7 @@ class Bot:
                 return f"圖片尺寸太大，請縮到 {MAX_PIXELS // 1_000_000} 百萬像素以內（例如 4000×4000）"
             except Exception:
                 return "無法讀取這張圖片，請改用 PNG、JPG 或 WebP"
-            cast = [{**n, "avatar": filename} if n["name"] == name else n for n in s.card["cast"]]
-            self.stories.update_card(s.id, {**s.card, "cast": cast})
+            self.stories.update_card(s.id, s.card.with_avatar(name, filename))
         return f"已更新「{name}」的頭像"
 
     def add_npc(self, chat_id: str, idea: str) -> str:
@@ -320,9 +271,9 @@ class Bot:
             except Exception:
                 log.exception("create npc failed")
                 return "建立角色失敗，請稍後再試"
-            if npc["name"] in st.names(s.card):
+            if npc["name"] in s.card.names():
                 return f"已經有叫「{npc['name']}」的角色了，換個構想試試"
-            self.stories.update_card(s.id, {**s.card, "cast": [*s.card["cast"], npc]})
+            self.stories.update_card(s.id, s.card.with_npc(npc))
         return f"新角色加入：{npc['name']}\n{npc['appearance']}\n\n他會在合適的時機登場。"
 
     def _generate(self, system: str, history: list[Message], names: list[str], emit) -> tuple[str, list[Beat]]:
@@ -338,9 +289,14 @@ class Bot:
                     # parse_script 會合併同角色的連續段落，所以除了最後一段，其餘都已定稿
                     done = st.parse_script(answer, names)[:-1]
                     if len(done) > sent:
-                        emit(done[sent:])
+                        try:
+                            emit(done[sent:])
+                        except Exception:
+                            # 平台送到一半失敗：畫面上可能已有部分段落，不能當成還沒送出就重來
+                            log.exception("emit failed after %d beats", sent)
+                            raise _Interrupted() from None
                         sent = len(done)
-            except Refused:
+            except (Refused, _Interrupted):
                 raise
             except Exception:
                 if sent:
@@ -382,19 +338,18 @@ class Bot:
         # 玩家訊息加上署名，NPC 才知道是誰在說話（多人同頻道也分得出來）；存檔也用署名版，歷史前綴保持穩定
         said = f"{speaker}：{text}" if speaker and text != CONTINUE else text
         with self._locks[chat_id]:
-            s = self.stories.active(chat_id)
+            s, rows = self.stories.active_with_recent(chat_id, limit=self.keep * 2 + 4)
             if not s:
                 return Reply([sys(NO_STORY)])
-            recent = [m for _, m in self.stories.unsummarized(s, limit=self.keep * 2 + 4)]
+            recent = [m for _, m in rows]
             answer, beats = self._produce(s, said, text, recent, emit)
             if answer is None:
                 return Reply(beats, Kind.FAILED)
-            user_msg, reply = Message("user", said), Message("assistant", answer)
-            self.stories.add_messages(s.id, user_msg, reply)
+            self.stories.record_turn(s.id, said, answer)
 
         # 記憶抽取與摘要都要再呼叫 LLM，放背景執行不拖慢回覆
         self.chronicler.turn_finished(chat_id, s.id)
-        return Reply(beats, Kind.STORY)
+        return Reply(beats, Kind.STORY, s.id)
 
     def _produce(self, s, said: str, query: str, recent: list[Message], emit) -> tuple[str | None, list[Beat]]:
         """對玩家的 said 生成回覆。成功回傳（完整回覆、尚未送出的段落）；失敗回傳（None、要給玩家看的說明）。"""
@@ -405,7 +360,7 @@ class Bot:
         system = st.system_prompt(s.card, s.summary)
         history = fit_history(system, history, self.budget)
         try:
-            answer, beats = self._generate(system, history, st.names(s.card), emit)
+            answer, beats = self._generate(system, history, s.card.names(), emit)
         except _Interrupted:
             return None, [sys("（回覆中斷了，這段不會記錄，請再傳一次）")]
         except Refused:
@@ -420,10 +375,9 @@ class Bot:
     def regenerate(self, chat_id: str, emit: Callable[[list[Beat]], None] | None = None) -> Reply:
         """重新生成最後一段回覆：玩家那句不變；新回覆成功才取代舊的，失敗時故事裡的舊回覆原樣保留。"""
         with self._locks[chat_id]:
-            s = self.stories.active(chat_id)
+            s, rows = self.stories.active_with_recent(chat_id, limit=self.keep * 2 + 6)
             if not s:
                 return Reply([sys(NO_STORY)])
-            rows = self.stories.unsummarized(s, limit=self.keep * 2 + 6)
             if len(rows) < 2 or rows[-1][1].role != "assistant" or rows[-2][1].role != "user":
                 return Reply([sys(NO_RETRY)])
             (user_id, user_msg), (reply_id, _) = rows[-2], rows[-1]
@@ -431,10 +385,10 @@ class Bot:
             answer, beats = self._produce(s, user_msg.text, user_msg.text, recent, emit)
             if answer is None:
                 return Reply([*beats, sys("（原本那段回覆保留著，可以再 /retry 一次）")], Kind.FAILED)
-            self.stories.replace_message(reply_id, answer)
+            self.stories.replace_reply(reply_id, answer)
         # 舊回覆可能已經整理進長期記憶：這一輪用新內容再整理一次
         self.chronicler.reply_replaced(chat_id, s.id, user_id)
-        return Reply(beats, Kind.RETRY)
+        return Reply(beats, Kind.RETRY, s.id)
 
     def _recall(self, s, query: str) -> tuple[list[str], list[str]]:
         """回傳（相關記憶、相關章節紀錄）；搜尋失敗就當作沒有，不擋對話。"""
@@ -449,13 +403,31 @@ class Bot:
             return [], []
         return memories, chapters
 
+    def _cast(self, chat_id: str) -> str:
+        s = self.stories.active(chat_id)
+        # 陣容不顯示秘密，保留懸念
+        return f"《{s.title}》\n{s.card.render(full=False)}" if s else NO_STORY
+
+    def _recap(self, chat_id: str) -> str:
+        s = self.stories.active(chat_id)
+        if not s:
+            return NO_STORY
+        return f"《{s.title}》前情提要：\n{s.summary}" if s.summary else "劇情還不長，還沒有前情提要"
+
+    def _memories(self, chat_id: str) -> str:
+        s = self.stories.active(chat_id)
+        if not s:
+            return NO_STORY
+        items = self.memory.list(chat_id, s.id)
+        return "故事記得：\n" + "\n".join(f"- {m}" for m in items) if items else "還沒有記住的事"
+
     def _list_stories(self, chat_id: str) -> str:
         stories = self.stories.list(chat_id)
         if not stories:
             return NO_STORY
         active = self.stories.active(chat_id)
         lines = [
-            f"{'▶' if active and s.id == active.id else '　'}{i}. 《{s.title}》{'、'.join(st.names(s.card))}"
+            f"{'▶' if active and s.id == active.id else '　'}{i}. 《{s.title}》{'、'.join(s.card.names())}"
             for i, s in enumerate(stories, 1)
         ]
         return "你的故事：\n" + "\n".join(lines) + "\n\n用「/switch 編號」切換"
@@ -467,3 +439,91 @@ class Bot:
         with self._locks[chat_id]:
             s = self.stories.switch(chat_id, stories[int(arg) - 1].id)
         return f"已切換到《{s.title}》\n\n用 /recap 回顧前情"
+
+
+PLATFORM_NAMES = {"discord": "Discord", "telegram": "Telegram"}
+
+
+def _me(bot: Bot, r: Request) -> Reply:
+    return notice(f"名稱：{r.player.name}\nID：{r.player.id}" if r.player else "無法辨識你是誰")
+
+
+# 所有指令。/help 的內容、各平台的指令選單與 respond 的分派都由這張表產生
+COMMANDS: dict[str, Command] = {
+    c.name: c
+    for c in [
+        Command("list", lambda b, r: notice(b._list_scenarios()), "劇本列表", "劇本列表"),
+        Command("play", lambda b, r: Reply(b.play(r.chat_id, r.arg)), "開始劇本", "開始劇本", arg="編號"),
+        Command(
+            "new",
+            lambda b, r: Reply(b.new_story(r.chat_id, r.arg)),
+            "讓 AI 依構想開新故事",
+            "開新故事，可描述多位角色，例如「/new 我是新來的騎士，傲嬌公主和她腹黑的宰相」",
+            arg="構想",
+        ),
+        Command("addnpc", lambda b, r: notice(b.add_npc(r.chat_id, r.arg)), "在目前故事加入新角色", "在目前故事加入新角色", arg="構想"),
+        Command("cast", lambda b, r: notice(b._cast(r.chat_id)), "角色陣容", "查看角色陣容", aliases=("/character",)),
+        Command(
+            "continue",
+            lambda b, r: b.chat(CONTINUE, r.chat_id, r.emit),
+            "你暫不行動，讓角色們推進劇情",
+            "你暫不行動，讓角色們自己推進劇情",
+            aliases=("/next",),
+        ),
+        Command(
+            "retry",
+            lambda b, r: b.regenerate(r.chat_id, r.emit),
+            "對上一段回覆不滿意，重新生成",
+            "對上一段回覆不滿意，重新生成（你說的那句不變）",
+            aliases=("/regen", "/reroll"),
+        ),
+        # 選單裡沒有參數：點下去只會看到確認說明，要再輸入「/restart 確定」才會刪
+        Command(
+            "restart",
+            lambda b, r: Reply(b.restart(r.chat_id, r.arg)),
+            "目前的故事從頭開始，並刪除舊進度（會先確認）",
+            "目前的故事從頭開始，並刪除舊的對話與記憶（會先請你確認）",
+        ),
+        Command("recap", lambda b, r: notice(b._recap(r.chat_id)), "前情提要", "前情提要"),
+        Command("memory", lambda b, r: notice(b._memories(r.chat_id)), "故事記住的事", "故事記住的事"),
+        Command("stories", lambda b, r: notice(b._list_stories(r.chat_id)), "這個頻道的所有故事", "所有故事"),
+        Command("switch", lambda b, r: notice(b._switch(r.chat_id, r.arg)), "切換故事", "切換故事", arg="編號"),
+        Command(
+            "avatar",
+            None,
+            help="換角色頭像（僅 Discord）",
+            arg="角色名（附圖片）",
+            platforms=frozenset({"discord"}),
+        ),
+        Command(
+            "name",
+            lambda b, r: notice(b._name(r.chat_id, r.player, r.arg)),
+            "設定你在這個頻道故事裡的名字（重設：改回原本的顯示名稱）",
+            "設定你在這個頻道故事裡的名字（/name 重設 改回原本的顯示名稱）",
+            arg="名字",
+        ),
+        Command("help", lambda b, r: notice(HELP_TEXT), "指令說明", aliases=("help", "說明", "/start")),
+        Command("me", _me),
+        Command("ping", lambda b, r: notice("pong")),
+    ]
+}
+
+ALIASES: dict[str, Command] = {
+    alias: c for c in COMMANDS.values() for alias in (f"/{c.name}", *c.aliases)
+}
+
+
+def menu(platform: str) -> list[Command]:
+    """這個平台的指令選單要註冊的指令。"""
+    return [
+        c
+        for c in COMMANDS.values()
+        if c.menu and c.handler and (c.platforms is None or platform in c.platforms)
+    ]
+
+
+HELP_TEXT = (
+    "沈浸式小說指令：\n"
+    + "\n".join(f"/{c.name}{' ' + c.arg if c.arg else ''} - {c.help}" for c in COMMANDS.values() if c.help)
+    + "\n直接打字就是你在故事中的行動或對白；「@角色名 …」對特定角色說話；「（OOC: …）」跟作者場外對話。"
+)

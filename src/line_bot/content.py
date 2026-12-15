@@ -7,6 +7,7 @@ from pathlib import Path
 import yaml
 
 from .avatars import square_png
+from .card import Card
 
 log = logging.getLogger(__name__)
 
@@ -42,14 +43,14 @@ class Scenario:
     user_role: str = ""
     opening: str = ""  # 劇本格式，已標好 [角色名]
 
-    def to_card(self) -> dict:
-        return {
-            "title": self.title,
-            "world": self.world,
-            "user_role": self.user_role,
-            "cast": [c.to_npc() for c in self.cast],
-            "opening_scene": self.opening,
-        }
+    def to_card(self) -> Card:
+        return Card(
+            title=self.title,
+            world=self.world,
+            user_role=self.user_role,
+            cast=tuple(c.to_npc() for c in self.cast),
+            opening_scene=self.opening,
+        )
 
 
 def _text(v) -> str:

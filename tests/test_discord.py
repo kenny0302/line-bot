@@ -21,20 +21,41 @@ class StreamLLM:
             yield REPLY[i : i + 4]
 
 
+class FakeMessage:
+    def __init__(self, log, entry):
+        self.log, self.entry = log, entry
+
+    async def delete(self):
+        self.log.remove(self.entry)
+        self.log.deleted.append(self.entry)
+
+
+class Log(list):
+    """送出的訊息；被收回的移到 deleted。"""
+
+    def __init__(self):
+        super().__init__()
+        self.deleted = []
+
+
 class FakeWebhook:
     def __init__(self, log):
         self.log = log
 
-    async def send(self, text, username=None, avatar_url=None, **kw):
-        self.log.append(("webhook", username, avatar_url, text, "thread" in kw))
+    async def send(self, text, username=None, avatar_url=None, wait=False, **kw):
+        entry = ("webhook", username, avatar_url, text, "thread" in kw)
+        self.log.append(entry)
+        return FakeMessage(self.log, entry)
 
 
 class FakeChannel:
     def __init__(self, cid=42):
-        self.id, self.log = cid, []
+        self.id, self.log = cid, Log()
 
     async def send(self, text):
-        self.log.append(("bot", None, None, text, False))
+        entry = ("bot", None, None, text, False)
+        self.log.append(entry)
+        return FakeMessage(self.log, entry)
 
     def typing(self):
         class Ctx:
@@ -111,7 +132,7 @@ def test_dm_falls_back_to_bold_names(tmp_path):
         return None
 
     dc._webhook = no_webhook
-    asyncio.run(dc.send(ch, [Beat("久遠", "「嗨」")], "discord:42"))
+    asyncio.run(dc.send(ch, [Beat("久遠", "「嗨」")]))
     assert ch.log == [("bot", None, None, "**久遠**\n「嗨」", False)]
 
 
@@ -196,7 +217,7 @@ def test_discord_passes_display_name(tmp_path):
 
     asyncio.run(run())
     s = dc.bot.stories.active("discord:42")
-    assert [m.text for _, m in dc.bot.stories.unsummarized(s, 10)][-2] == "kenny：早安"
+    assert [m.text for _, m in dc.bot.stories.unsummarized(s.id, 10)][-2] == "kenny：早安"
     assert dc.tree.get_command("name") is not None
 
 
@@ -278,3 +299,35 @@ def test_settings_parse_discord_allowlists(monkeypatch):
     monkeypatch.setenv("DISCORD_ALLOWED_GUILDS", "my-server")
     with pytest.raises(RuntimeError, match="DISCORD_ALLOWED_GUILDS"):
         Settings.from_env()
+
+
+class DropsMidStream(StreamLLM):
+    def stream(self, system, history):
+        yield "[旁白] 雨停了。\n[久遠] 「你"
+        raise RuntimeError("connection reset")
+
+
+def test_retry_retracts_the_old_reply_after_the_new_one(tmp_path):
+    dc, ch = make(tmp_path)
+
+    async def run():
+        await dc.handle(ch, "/play s", FakeUser())
+        await dc.handle(ch, "早安", FakeUser())
+        old = list(ch.log[-3:])
+        await dc.handle(ch, "/retry", FakeUser())
+        return old
+
+    old = asyncio.run(run())
+    assert ch.log.deleted == old and [e[3] for e in ch.log[-3:]] == ["夜深了。", "「學弟。」", "「哼。」"]
+
+
+def test_interrupted_turn_retracts_what_was_already_sent(tmp_path):
+    dc, ch = make(tmp_path)
+
+    async def run():
+        await dc.handle(ch, "/play s", FakeUser())
+        dc.bot.llm = DropsMidStream()
+        await dc.handle(ch, "早安", FakeUser())
+
+    asyncio.run(run())
+    assert [e[3] for e in ch.log.deleted] == ["雨停了。"] and "回覆中斷了" in ch.log[-1][3]

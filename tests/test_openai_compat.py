@@ -252,7 +252,7 @@ def test_the_last_turn_is_never_summarized(tmp_path):
     # 一段回覆就超過可用空間的 3 成，仍保留最後一輪原文，/retry 才有東西可改
     s = b.stories.active("c")
     assert b.llm.summaries >= 1
-    assert [m.text for _, m in b.stories.unsummarized(s, 50)] == ["行動2", "[旁白] " + "長" * 900]
+    assert [m.text for _, m in b.stories.unsummarized(s.id, 50)] == ["行動2", "[旁白] " + "長" * 900]
 
 
 def test_to_traditional():

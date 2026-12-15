@@ -1,0 +1,94 @@
+"""故事設定（card）：標題、世界觀、玩家身分、角色陣容、開場白。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+
+from .story import NPC_FIELDS, STORY_FIELDS, Beat, parse_script
+
+
+def is_authored(npc: dict) -> bool:
+    """作者撰寫的角色卡（description 全文），相對於 AI 生成的結構化欄位。"""
+    return "description" in npc
+
+
+def render_npc(npc: dict, *, full: bool = True) -> str:
+    """full=False 給玩家看：作者角色只顯示簡介，AI 生成角色隱藏秘密。"""
+    if is_authored(npc):
+        lines = [f"{label}：{npc[k]}" for k, label in (("gender", "性別"), ("intro", "簡介")) if npc.get(k)]
+        if full:
+            lines.append(f"<角色設定>\n{npc['description']}\n</角色設定>")
+            if npc.get("examples"):
+                lines.append("<範例對話>\n" + "\n---\n".join(npc["examples"]) + "\n</範例對話>")
+        return "\n".join(lines)
+    return "\n".join(
+        f"{label}：{npc.get(key, '')}" for key, label in NPC_FIELDS.items() if full or key != "secret"
+    )
+
+
+@dataclass(frozen=True)
+class Card:
+    """NPC 仍是 dict：作者角色與 AI 生成角色的欄位不同，由 render_npc 分辨。"""
+
+    title: str
+    world: str
+    user_role: str
+    cast: tuple[dict, ...]
+    opening_scene: str
+
+    @classmethod
+    def from_dict(cls, card: dict) -> Card:
+        """讀入儲存或 LLM 產生的設定；相容單一角色的舊版角色卡。"""
+        if "cast" in card:
+            cast = tuple(card["cast"])
+        else:
+            npc = {k: card.get(k, "") for k in NPC_FIELDS}
+            npc["relationship_to_user"] = card.get("relationship", "")
+            cast = (npc,)
+        return cls(
+            title=card.get("title", ""),
+            world=card.get("world", ""),
+            user_role=card.get("user_role", ""),
+            cast=cast,
+            opening_scene=card.get("opening_scene", ""),
+        )
+
+    def to_dict(self) -> dict:
+        return {
+            "title": self.title,
+            "world": self.world,
+            "user_role": self.user_role,
+            "cast": list(self.cast),
+            "opening_scene": self.opening_scene,
+        }
+
+    def names(self) -> list[str]:
+        return [npc["name"] for npc in self.cast]
+
+    def avatars(self) -> dict[str, str]:
+        """角色名 → 頭像檔名；沒有頭像的是空字串。"""
+        return {npc["name"]: npc.get("avatar", "") for npc in self.cast}
+
+    def with_npc(self, npc: dict) -> Card:
+        return replace(self, cast=(*self.cast, npc))
+
+    def with_avatar(self, name: str, filename: str) -> Card:
+        return replace(self, cast=tuple({**npc, "avatar": filename} if npc["name"] == name else npc for npc in self.cast))
+
+    def opening_beats(self) -> list[Beat]:
+        return parse_script(self.opening_scene, self.names())
+
+    def intro(self, status: str) -> str:
+        """開新故事、開始劇本、重新開始時的介紹；status 接在標題後面。"""
+        lines = [f"《{self.title}》{status}", f"登場角色：{'、'.join(self.names())}"]
+        if self.user_role:
+            lines.append(f"你的身分：{self.user_role}")
+        lines.append("（/cast 查看角色陣容）")
+        return "\n".join(lines)
+
+    def render(self, *, full: bool = True) -> str:
+        """full=True 是給導演的完整設定；full=False 給玩家看，不含秘密。"""
+        fields = self.to_dict()
+        head = "\n".join(f"{label}：{fields[key]}" for key, label in STORY_FIELDS.items() if fields.get(key))
+        npcs = [f"【{npc['name']}】\n{render_npc(npc, full=full)}" for npc in self.cast]
+        return "\n\n".join(filter(None, [head, *npcs]))

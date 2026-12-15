@@ -48,7 +48,7 @@ def make(tmp_path, memory=None, **kw):
 
 def saved(b, story=None):
     s = story or b.stories.active("c")
-    return [m.text for _, m in b.stories.unsummarized(s, 50)]
+    return [m.text for _, m in b.stories.unsummarized(s.id, 50)]
 
 
 def test_restart_asks_for_confirmation_and_changes_nothing(tmp_path):
@@ -106,13 +106,12 @@ def test_confirmation_words(tmp_path):
 def test_restart_keeps_added_characters(tmp_path):
     b = make(tmp_path)
     s = b.stories.active("c")
-    extra = {**s.card["cast"][0], "name": "新角色"}
-    b.stories.update_card(s.id, {**s.card, "cast": [*s.card["cast"], extra]})
+    b.stories.update_card(s.id, s.card.with_npc({**s.card.cast[0], "name": "新角色"}))
 
     beats = b.respond("/restart 確定", "c").beats
 
     assert "新角色" in beats[0].text
-    assert [c["name"] for c in b.stories.active("c").card["cast"]][-1] == "新角色"
+    assert b.stories.active("c").card.names()[-1] == "新角色"
 
 
 def test_restart_leaves_other_stories_alone(tmp_path):
@@ -186,5 +185,5 @@ def test_mem0_forget_deletes_memories_and_chapter_records():
 
 
 def test_restart_is_listed_as_a_command():
-    assert "restart" in COMMANDS and COMMANDS["restart"][1] is None
+    assert "restart" in COMMANDS and COMMANDS["restart"].arg is None
     assert "/restart" in HELP_TEXT

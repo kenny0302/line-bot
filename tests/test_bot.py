@@ -217,9 +217,9 @@ def test_existing_database_is_upgraded_without_reprocessing(db):
     store = StoryStore(db)
     assert store.get(1).memorized_upto == 2 and store.pending_memory() == []
     StoryStore(db)  # 再開一次不會出錯
-    store.add_messages(1, st.Message("user", "c"))
+    store.record_turn(1, "c", "d")
     assert store.pending_memory() == [("c", 1)]
-    assert [m.text for _, m in store.unmemorized(1, 10)] == ["c"]
+    assert [m.text for _, m in store.unmemorized(1, 10)] == ["c", "d"]
 
 
 def test_summarizing_also_files_a_chapter_that_later_turns_recall(llm, mem, db):
@@ -320,10 +320,15 @@ def test_failed_turns_are_not_saved(bot, llm, mem):
 
 
 def test_legacy_single_character_card(db):
-    store = StoryStore(db)
-    s = store.create_story("c", "舊", {"title": "舊", "name": "莉莉絲", "relationship": "朋友", "world": "森林"})
-    assert st.names(s.card) == ["莉莉絲"]
-    assert s.card["cast"][0]["relationship_to_user"] == "朋友"
+    import sqlite3
+
+    StoryStore(db)
+    legacy = json.dumps({"title": "舊", "name": "莉莉絲", "relationship": "朋友", "world": "森林"}, ensure_ascii=False)
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO stories (id, chat_id, title, card, created_at) VALUES (1, 'c', '舊', ?, 0)", (legacy,))
+    s = StoryStore(db).get(1)
+    assert s.card.names() == ["莉莉絲"] and s.card.world == "森林"
+    assert s.card.cast[0]["relationship_to_user"] == "朋友"
 
 
 @pytest.mark.parametrize(
@@ -400,3 +405,69 @@ def test_name_command_overrides_per_channel(llm, mem, db):
     assert "叫「阿明」" in b2.respond("/name", "c", player=me).beats[0].text
     assert "改回" in b2.respond("/name 重設", "c", player=me).beats[0].text
     assert "叫「Kenny」" in b2.respond("/name", "c", player=me).beats[0].text
+
+
+def test_commands_come_from_one_table(bot):
+    from line_bot.bot import COMMANDS, Player, menu
+
+    assert plain(bot.respond("/start", "telegram:1").beats) == [HELP_TEXT]
+    me = Player("7", "kenny")
+    assert plain(bot.respond("/me", "c", player=me).beats) == ["名稱：kenny\nID：7"]
+    assert plain(bot.respond("/avatar 公主", "telegram:1").beats) == ["這個指令只在 Discord 有效"]
+    # 選單只放有說明、由 Bot 處理、這個平台可用的指令
+    assert "avatar" not in {c.name for c in menu("discord")} | {c.name for c in menu("telegram")}
+    assert {"me", "ping"}.isdisjoint(c.name for c in menu("telegram"))
+    for c in COMMANDS.values():
+        if c.help:
+            assert f"/{c.name}" in HELP_TEXT
+
+
+def test_store_reads_the_current_recap_watermark(db):
+    from line_bot.card import Card
+
+    store = StoryStore(db)
+    s = store.start("c", Card("t", "", "", ({"name": "久遠"},), "[久遠] 開場"))
+    store.record_turn(s.id, "a", "b")
+    (opening_id, _), *_ = store.unsummarized(s.id)
+    store.update_summary(s.id, "摘要", opening_id)
+    # s 是摘要前拿到的快照；讀取以資料庫裡的進度為準
+    assert s.summarized_upto == 0
+    assert [m.text for _, m in store.unsummarized(s.id)] == ["a", "b"]
+
+
+def test_restart_replaces_the_story_in_one_step(db):
+    from line_bot.card import Card
+
+    store = StoryStore(db)
+    old = store.start("c", Card("t", "", "", ({"name": "久遠"},), "[久遠] 開場"))
+    store.record_turn(old.id, "a", "b")
+    new = store.restart(old)
+    assert store.get(old.id) is None and store.active("c") == new
+    assert [s.id for s in store.list("c")] == [new.id]
+    assert [m.text for _, m in store.unsummarized(new.id)] == ["[久遠] 開場"]
+
+
+def test_recap_and_recent_messages_are_read_together(db):
+    from line_bot.card import Card
+
+    store = StoryStore(db)
+    s = store.start("c", Card("t", "", "", ({"name": "久遠"},), "[久遠] 開場"))
+    store.record_turn(s.id, "a", "b")
+    (opening_id, _), *_ = store.unsummarized(s.id)
+    store.update_summary(s.id, "摘要", opening_id)
+    story, rows = store.active_with_recent("c", 10)
+    assert story.summary == "摘要" and [m.text for _, m in rows] == ["a", "b"]
+    assert store.active_with_recent("other", 10) == (None, [])
+
+
+def test_restart_fills_in_a_missing_card_title(db):
+    import sqlite3
+
+    StoryStore(db)
+    card = json.dumps({"title": "", "cast": [{"name": "久遠"}], "opening_scene": ""}, ensure_ascii=False)
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO stories (id, chat_id, title, card, created_at) VALUES (1, 'c', '未命名', ?, 0)", (card,))
+        conn.execute("INSERT INTO active_story (chat_id, story_id) VALUES ('c', 1)")
+    store = StoryStore(db)
+    new = store.restart(store.get(1))
+    assert new.title == "未命名" and new.card.intro("重新開始").startswith("《未命名》")

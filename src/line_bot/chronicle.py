@@ -129,7 +129,7 @@ class Chronicler:
             # 排進佇列之後故事被刪了（/restart）
             return
         # 一次讀完：先數再讀的話，中間多一輪會讓 limit 切掉最舊的訊息，它們就永遠不會被摘要
-        msgs = self.stories.unsummarized(s)
+        msgs = self.stories.unsummarized(story_id)
         n = len(msgs)
         retain = self.keep
         if self.budget is not None:

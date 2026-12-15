@@ -15,7 +15,7 @@ Discord / Telegram 沈浸式小說 bot。AI 擔任導演與旁白、同時扮演
 | `/cast` | 角色陣容（不顯示秘密） |
 | `/continue` | 玩家暫不行動，讓 NPC 之間互動推進劇情 |
 | `/restart` | 目前的故事用同一份設定從頭開始，並刪除舊的對話、前情提要與長期記憶。會先顯示確認說明，輸入 `/restart 確定` 才執行。想保留舊進度就改用 `/play`／`/new` 另開一個 |
-| `/retry` | 對上一段回覆不滿意時重新生成：玩家那句不變，新回覆成功才取代舊的。Telegram 會在新回覆送完後收回舊的那幾則訊息（48 小時內、bot 沒重啟過），中斷時則收回送到一半的新段落、保留舊的；Discord 舊訊息會留著 |
+| `/retry` | 對上一段回覆不滿意時重新生成：玩家那句不變，新回覆成功才取代舊的。新回覆送完後會收回舊的那幾則訊息（bot 沒重啟過；Telegram 限 48 小時內），中斷時則收回送到一半的新段落、保留舊的 |
 | `/recap` | 前情提要 |
 | `/memory` | 這個故事記住的事 |
 | `/stories`、`/switch 編號` | 列出 / 切換故事 |
@@ -138,10 +138,12 @@ bot 必須是單一 process（Discord 連線、qdrant 本機模式與 SQLite 鎖
 ```
 src/line_bot/
   app.py               FastAPI：GET /avatars、GET /healthz；lifespan 啟動 Discord
+  session.py           平台無關的一輪處理：名單、串流、依回覆種類收回訊息
   discord_channel.py   Discord 串接（webhook 扮演 NPC、斜線指令、/avatar）
   telegram_channel.py  Telegram 串接（long polling、粗體名字標示 NPC、送訊節流）
   bot.py               指令、對話流程、串流拆段
   chronicle.py         每輪結束後的背景整理：長期記憶、前情提要、章節紀錄
+  card.py              故事設定（Card）：陣容、頭像、開場、給導演與玩家看的設定文字
   story.py             陣容 schema、劇本格式解析、導演 / 摘要 / 記憶抽取提示詞
   store.py             SQLite：故事、角色卡、完整對話、前情提要
   content.py           角色庫 / 劇本載入

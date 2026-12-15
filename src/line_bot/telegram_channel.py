@@ -5,11 +5,13 @@ import html
 import logging
 import time
 from collections import defaultdict
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 import httpx
 
-from .bot import COMMANDS, Bot, Kind, Player
+from .bot import Bot, Player, menu
+from .session import ChannelSession
 from .story import Beat
 
 log = logging.getLogger(__name__)
@@ -106,6 +108,8 @@ def render(beat: Beat) -> list[dict]:
 
 
 class TelegramChannel:
+    name = "telegram"
+
     def __init__(
         self,
         bot: Bot,
@@ -126,8 +130,7 @@ class TelegramChannel:
         self._tasks: set[asyncio.Task] = set()
         self._send_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._next_send: dict[int, float] = {}
-        # 每個故事空間最近一段劇情回覆的訊息 id，/retry 時用來收回；只存在記憶體，重啟後就不收回舊訊息
-        self._last_reply: dict[str, list[int]] = {}
+        self.session = ChannelSession(bot, self)
 
     async def start(self) -> None:
         if not await self._connect():
@@ -180,8 +183,8 @@ class TelegramChannel:
 
     async def register_commands(self) -> None:
         commands = [
-            {"command": name, "description": f"{desc}（/{name} {arg}）" if arg else desc}
-            for name, (desc, arg) in COMMANDS.items()
+            {"command": c.name, "description": f"{c.menu}（/{c.name} {c.arg}）" if c.arg else c.menu}
+            for c in menu("telegram")
         ]
         await self.api.call("setMyCommands", commands=commands)
 
@@ -216,20 +219,7 @@ class TelegramChannel:
         private = chat.get("type") == "private"
         # 群組的回覆串也帶 message_thread_id，要有 is_topic_message 才是 topic；私訊沒有回覆串
         topic = msg.get("message_thread_id") if private or msg.get("is_topic_message") else None
-        target = Target(chat["id"], topic, private)
-        if self.allowed_users and user.get("id") not in self.allowed_users:
-            log.info("telegram: 拒絕不在名單內的使用者 id=%s", user.get("id"))
-            # 私訊回覆對方的 ID，方便本人加進名單；群組裡不出聲
-            if private:
-                await self._refuse(target, user)
-            return
-        await self.handle(target, text, user)
-
-    async def _refuse(self, target: Target, user: dict) -> None:
-        try:
-            await self.send(target, [Beat(None, f"這個 bot 只開放給指定的使用者。\n你的 ID：{user.get('id')}")])
-        except TelegramError as e:
-            log.warning("telegram refuse failed: %s", e)
+        await self.handle(Target(chat["id"], topic, private), text, user)
 
     def _own_command(self, text: str) -> str | None:
         """群組裡指令會寫成 /play@botname：去掉自己的名字；指給別的 bot 的回傳 None。"""
@@ -242,45 +232,27 @@ class TelegramChannel:
         return f"{cmd}{sep}{rest}"
 
     async def handle(self, target: Target, text: str, user: dict) -> None:
-        cmd = text.split(maxsplit=1)[0].lower()
+        await self.session.handle(target, text, Player(str(user["id"]), display_name(user)))
+
+    # --- Platform：給 ChannelSession 用 ---
+
+    def chat_id(self, target: Target) -> str:
+        return target.cid
+
+    def is_private(self, target: Target) -> bool:
+        return target.private
+
+    def permitted(self, target: Target, player: Player) -> bool:
+        # 有設定時只有名單內的 Telegram 使用者 ID 能用；空的表示不限制
+        return not self.allowed_users or int(player.id) in self.allowed_users
+
+    @asynccontextmanager
+    async def typing(self, target: Target):
+        task = asyncio.create_task(self._typing(target))
         try:
-            if cmd == "/me":
-                await self.send(target, [Beat(None, f"名稱：{display_name(user)}\nID：{user['id']}")])
-                return
-            if cmd == "/avatar":
-                await self.send(target, [Beat(None, "Telegram 無法顯示角色頭像，這個指令只在 Discord 有效")])
-                return
-            if cmd == "/start":
-                text = "/help"
-            loop = asyncio.get_running_loop()
-            # 這一輪送出的劇情訊息 id
-            story: list[int] = []
-
-            def emit(beats: list[Beat]) -> None:
-                # 在工作執行緒裡呼叫：排進 event loop 並等它送完，維持段落順序
-                asyncio.run_coroutine_threadsafe(self.send(target, beats, story), loop).result()
-
-            player = Player(str(user["id"]), display_name(user))
-            typing = asyncio.create_task(self._typing(target))
-            try:
-                reply = await loop.run_in_executor(
-                    None, lambda: self.bot.respond(text, target.cid, emit=emit, player=player)
-                )
-            finally:
-                typing.cancel()
-            if reply.kind is Kind.FAILED:
-                # 這輪沒有記錄：串流中已送出的半截段落也收回，畫面才和故事一致
-                await self._delete(target, story)
-                await self.send(target, reply.beats)
-                return
-            await self.send(target, reply.beats, story)
-            if reply.kind is Kind.RETRY:
-                # 新回覆完整送出後才收回被取代的那段
-                await self._delete(target, self._last_reply.pop(target.cid, []))
-            if reply.kind in (Kind.STORY, Kind.RETRY):
-                self._last_reply[target.cid] = story
-        except Exception:
-            log.exception("telegram handle failed")
+            yield
+        finally:
+            task.cancel()
 
     async def _typing(self, target: Target) -> None:
         try:
@@ -290,17 +262,17 @@ class TelegramChannel:
         except TelegramError:
             pass
 
-    async def send(self, target: Target, beats: list[Beat], story: list[int] | None = None) -> None:
-        """送出段落；有給 story 時，把劇情段落（有說話者）的訊息 id 記進去。"""
+    async def send(self, target: Target, beats: list[Beat], sent: list[int] | None = None) -> None:
+        """送出段落；有給 sent 時，每送出一則就把訊息 id 記進去。"""
         for beat in beats:
             if not beat.text.strip():
                 continue
             for part in render(beat):
                 message_id = await self._post(target, part)
-                if story is not None and beat.speaker is not None and message_id is not None:
-                    story.append(message_id)
+                if sent is not None and message_id is not None:
+                    sent.append(message_id)
 
-    async def _delete(self, target: Target, ids: list[int]) -> None:
+    async def delete(self, target: Target, ids: list[int]) -> None:
         """收回訊息。Telegram 只允許刪 48 小時內的訊息；刪不掉不影響後續。"""
         for i in range(0, len(ids), DELETE_BATCH):
             try:

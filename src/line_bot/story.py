@@ -2,9 +2,12 @@
 
 import re
 from dataclasses import dataclass
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
 
 from .llm import Message, Provider
+
+if TYPE_CHECKING:
+    from .card import Card
 
 NARRATOR = "旁白"
 
@@ -163,52 +166,8 @@ def parse_script(text: str, names: list[str]) -> list[Beat]:
     return [Beat(b.speaker, b.text.strip()) for b in beats if b.text.strip()]
 
 
-def is_authored(npc: dict) -> bool:
-    """作者撰寫的角色卡（description 全文），相對於 AI 生成的結構化欄位。"""
-    return "description" in npc
-
-
-def normalize_card(card: dict) -> dict:
-    """相容單一角色的舊版角色卡。"""
-    if "cast" in card:
-        return card
-    npc = {k: card.get(k, "") for k in NPC_FIELDS}
-    npc["relationship_to_user"] = card.get("relationship", "")
-    return {
-        "title": card.get("title", ""),
-        "world": card.get("world", ""),
-        "user_role": card.get("user_role", ""),
-        "cast": [npc],
-        "opening_scene": card.get("opening_scene", ""),
-    }
-
-
-def names(card: dict) -> list[str]:
-    return [c["name"] for c in card["cast"]]
-
-
-def render_npc(npc: dict, *, full: bool = True) -> str:
-    """full=False 給玩家看：作者角色只顯示簡介，AI 生成角色隱藏秘密。"""
-    if is_authored(npc):
-        lines = [f"{label}：{npc[k]}" for k, label in (("gender", "性別"), ("intro", "簡介")) if npc.get(k)]
-        if full:
-            lines.append(f"<角色設定>\n{npc['description']}\n</角色設定>")
-            if npc.get("examples"):
-                lines.append("<範例對話>\n" + "\n---\n".join(npc["examples"]) + "\n</範例對話>")
-        return "\n".join(lines)
-    return "\n".join(
-        f"{label}：{npc.get(key, '')}" for key, label in NPC_FIELDS.items() if full or key != "secret"
-    )
-
-
-def render_card(card: dict, *, full: bool = True) -> str:
-    head = "\n".join(f"{label}：{card[key]}" for key, label in STORY_FIELDS.items() if card.get(key))
-    npcs = [f"【{npc['name']}】\n{render_npc(npc, full=full)}" for npc in card["cast"]]
-    return "\n\n".join(filter(None, [head, *npcs]))
-
-
-def system_prompt(card: dict, summary: str) -> str:
-    parts = [ROLEPLAY_SYSTEM, f"<設定>\n{render_card(card)}\n</設定>"]
+def system_prompt(card: "Card", summary: str) -> str:
+    parts = [ROLEPLAY_SYSTEM, f"<設定>\n{card.render()}\n</設定>"]
     if summary:
         parts.append(f"<前情提要>\n{summary}\n</前情提要>")
     return "\n\n".join(parts)
@@ -230,8 +189,8 @@ def create_card(llm: Provider, idea: str) -> dict:
     return llm.structured(CARD_SYSTEM, CARD_PROMPT.format(fmt=SCRIPT_FORMAT, idea=idea), CARD_SCHEMA)
 
 
-def create_npc(llm: Provider, card: dict, summary: str, idea: str) -> dict:
-    prompt = NPC_PROMPT.format(story=render_card(card), summary=summary or "（尚無）", idea=idea)
+def create_npc(llm: Provider, card: "Card", summary: str, idea: str) -> dict:
+    prompt = NPC_PROMPT.format(story=card.render(), summary=summary or "（尚無）", idea=idea)
     return llm.structured(CARD_SYSTEM, prompt, NPC_SCHEMA)
 
 
