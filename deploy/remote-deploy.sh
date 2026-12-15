@@ -5,6 +5,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 set -a; . deploy/remote.env; set +a
 
+# 打包的是工作目錄：只部署已 commit、檢查通過的程式
+if [[ -n "$(git status --porcelain)" ]]; then
+    echo "工作目錄有未 commit 的修改，先 commit 再部署：" >&2
+    git status --short >&2
+    exit 1
+fi
+./scripts/check.sh
+
 bundle=$(./deploy/bundle.sh)
 key="bundles/$(basename "$bundle")"
 echo "==> 上傳 s3://$BUCKET/$key"

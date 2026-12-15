@@ -1,11 +1,10 @@
-import base64
-import hashlib
-import hmac
 import json
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from support import ManualTimers
+from support import make_bot as build_bot
 
 from line_bot import story as st
 from line_bot.app import create_app
@@ -15,8 +14,6 @@ from line_bot.llm import Refused
 from line_bot.memory import NullMemory
 from line_bot.store import StoryStore
 from line_bot.story import Beat
-from support import ManualTimers
-from support import make_bot as build_bot
 
 
 def npc(name, secret="秘密"):

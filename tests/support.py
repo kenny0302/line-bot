@@ -1,4 +1,4 @@
-"""測試共用的替身：依序執行的佇列、手動觸發的計時器、組好 Chronicler 的 Bot。"""
+"""測試共用的替身：依序執行的佇列、手動觸發的計時器、會在第 N 次失敗的平台呼叫、組好 Chronicler 的 Bot。"""
 
 from concurrent.futures import Future
 
@@ -48,7 +48,7 @@ class ManualTimers:
     """取代 threading.Timer：不會自己觸發，fire() 時才執行還沒取消的。"""
 
     def __init__(self):
-        self.started: list["ManualTimers.Timer"] = []
+        self.started: list[ManualTimers.Timer] = []
 
     class Timer:
         def __init__(self, interval, fn, args=()):
@@ -75,6 +75,22 @@ class ManualTimers:
         for timer in self.live:
             timer.cancel()
             timer.fn(*timer.args)
+
+
+def fail_on(call, n, error=None, when=None):
+    """包住平台的非同步呼叫（送出、API），讓符合 when 的第 n 次呼叫丟出 error，其他照常。
+    用來測「送到一半失敗」：已送出的要能收回，這輪不能重跑。"""
+    count = 0
+
+    async def wrapped(*args, **kwargs):
+        nonlocal count
+        if when is None or when(*args, **kwargs):
+            count += 1
+            if count == n:
+                raise error or ConnectionError("send failed")
+        return await call(*args, **kwargs)
+
+    return wrapped
 
 
 def make_bot(llm, stories, memory=None, *, history_turns=10, delay=0, executor=None, timer=None, **kw) -> Bot:

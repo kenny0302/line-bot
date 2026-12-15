@@ -6,17 +6,14 @@
 import asyncio
 import logging
 from contextlib import AbstractAsyncContextManager
-from typing import Any, Generic, Protocol, TypeVar
+from typing import Any, Protocol
 
 from .bot import Bot, Kind, Player
 from .story import Beat
 
 log = logging.getLogger(__name__)
 
-Place = TypeVar("Place")
-
-
-class Platform(Protocol[Place]):
+class Platform[Place](Protocol):
     """place 是平台上的一個聊天位置（Discord 頻道、Telegram 聊天加 topic）。"""
 
     name: str
@@ -38,7 +35,7 @@ class Platform(Protocol[Place]):
     def typing(self, place: Place) -> AbstractAsyncContextManager: ...
 
 
-class ChannelSession(Generic[Place]):
+class ChannelSession[Place]:
     def __init__(self, bot: Bot, platform: Platform[Place]):
         self.bot = bot
         self.platform = platform

@@ -3,6 +3,8 @@ import logging
 
 import httpx
 import pytest
+from support import fail_on
+from support import make_bot as build_bot
 
 from line_bot import telegram_channel as tg
 from line_bot.config import Settings
@@ -10,8 +12,13 @@ from line_bot.content import Character, Scenario
 from line_bot.memory import NullMemory
 from line_bot.store import StoryStore
 from line_bot.story import Beat
-from line_bot.telegram_channel import MAX_TEXT, Target, TelegramAPI, TelegramChannel, TelegramError
-from support import make_bot as build_bot
+from line_bot.telegram_channel import (
+    MAX_TEXT,
+    Target,
+    TelegramAPI,
+    TelegramChannel,
+    TelegramError,
+)
 
 REPLY = "[旁白] 夜深了。\n[久遠] 「學弟。」\n[凜] 「哼。」"
 PRIVATE = Target(42, None, True)
@@ -549,15 +556,6 @@ def test_retry_after_switching_stories_retracts_only_that_storys_reply(tmp_path)
 
 def test_send_failure_mid_stream_still_retracts_what_went_out(tmp_path):
     ch, api = make(tmp_path)
-    original = api.call
-    failed = []
-
-    async def flaky(method, **params):
-        # 第一段拆成兩則，第二則送不出去（例如連線中斷）
-        if method == "sendMessage" and api.last_id == 101 and not failed:
-            failed.append(1)
-            raise TelegramError(0, "ConnectError")
-        return await original(method, **params)
 
     class LongFirstBeat(StreamLLM):
         def stream(self, system, history):
@@ -569,7 +567,8 @@ def test_send_failure_mid_stream_still_retracts_what_went_out(tmp_path):
         api.calls.clear()
         api.last_id = 100
         ch.bot.llm = LongFirstBeat()
-        api.call = flaky
+        # 第一段拆成兩則，第二則送不出去（例如連線中斷）
+        api.call = fail_on(api.call, 2, TelegramError(0, "ConnectError"), when=lambda method, **_: method == "sendMessage")
         await ch.handle(PRIVATE, "早安", KENNY)
 
     asyncio.run(run())

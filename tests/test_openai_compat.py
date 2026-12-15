@@ -1,4 +1,5 @@
 import pytest
+from support import make_bot as build_bot
 
 from line_bot import llm
 from line_bot.bot import STORY_START, fit_history
@@ -6,7 +7,6 @@ from line_bot.llm import Message
 from line_bot.llm.openai_compat import extract_json, thinking_body
 from line_bot.memory import NullMemory
 from line_bot.store import StoryStore
-from support import make_bot as build_bot
 
 
 def test_extract_json_handles_think_and_fences():

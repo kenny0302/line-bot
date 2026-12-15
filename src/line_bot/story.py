@@ -1,8 +1,9 @@
 """沈浸式小說：多角色陣容、劇本格式、提示詞組裝、前情提要。"""
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING
 
 from .llm import Message, Provider
 

@@ -2,13 +2,13 @@
 
 
 import pytest
+from support import make_bot as build_bot
 
 from line_bot.bot import CONTINUE, NO_RETRY, NO_STORY, Kind, Reply
 from line_bot.content import Character, Scenario
 from line_bot.memory import NullMemory
 from line_bot.store import StoryStore
 from line_bot.story import Beat
-from support import make_bot as build_bot
 
 FIRST = "[旁白] 夜深了。\n[久遠] 「學弟。」"
 SECOND = "[旁白] 雨停了。\n[久遠] 「你回來了。」\n[凜] 「哼。」"

@@ -1,7 +1,8 @@
 """與模型廠商無關的對話介面；換模型只需新增 Provider 實作並在 create 註冊。"""
 
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from typing import Any, Iterator, Literal, Protocol, Sequence
+from typing import Any, Literal, Protocol
 
 
 @dataclass(frozen=True)

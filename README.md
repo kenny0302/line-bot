@@ -92,7 +92,7 @@ messages: 尚未摘要的近期原文 ... + [相關章節紀錄 + 相關記憶 +
 
 ```sh
 uv sync
-uv run pytest
+./scripts/check.sh         # ruff + pytest，CI 與部署前都跑這支
 uv run line-bot            # 讀 .env，連上 Discord / Telegram，HTTP 聽 PORT（預設 8080，提供頭像與 /healthz）
 ```
 
@@ -118,7 +118,8 @@ uv run line-bot            # 讀 .env，連上 Discord / Telegram，HTTP 聽 POR
 一台 t4g.small（arm64）EC2，Security Group 只開 80/443，管理一律走 SSM：instance role 掛 `AmazonSSMManagedInstanceCore`，再加一條只允許 `s3:PutObject` 到備份前綴的 inline policy。目標設定複製 `deploy/remote.env.example` 為 `deploy/remote.env` 填入（已 gitignore）；S3 bucket 建議設 lifecycle：`bundles/` 7 天、`env/` 1 天、`backups/` 90 天。
 
 ```sh
-./deploy/remote-deploy.sh      # 打包 → S3 → presigned URL → SSM 在機器上執行 install.sh
+./deploy/remote-deploy.sh      # 檢查工作目錄乾淨、跑 scripts/check.sh → 打包 → S3 → presigned URL → SSM 在機器上執行 install.sh
+./deploy/health.sh [分鐘]      # 部署後看容器狀態與最近的 bot log
 ./deploy/push-env.sh           # 把本機 .env 更新到伺服器（S3 暫存 5 分鐘、寫入後即刪除）並重啟 bot
 aws ssm start-session --profile "$AWS_PROFILE" --region "$AWS_REGION" --target "$INSTANCE_ID"   # 互動登入
 ```
@@ -152,7 +153,8 @@ src/line_bot/
   llm/                 Provider 介面 + Claude / OpenAI 相容實作
   memory/              mem0 長期劇情記憶
 content/               角色卡與劇本（YAML）
-deploy/                docker-compose、Caddyfile、install / bundle / backup / remote-deploy / push-env
+deploy/                docker-compose、Caddyfile、install / bundle / backup / remote-deploy / push-env / health
+scripts/               check.sh（lint + 測試）、mutate.py（確認測試抓得到刻意改壞的程式）
 Dockerfile
 tests/
 ```

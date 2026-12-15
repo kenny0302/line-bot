@@ -1,13 +1,13 @@
 import asyncio
 
-import discord
+from support import fail_on
+from support import make_bot as build_bot
 
 from line_bot.content import Character, Scenario
 from line_bot.discord_channel import MAX_TEXT, DiscordChannel, split_beats
 from line_bot.memory import NullMemory
 from line_bot.store import StoryStore
 from line_bot.story import Beat
-from support import make_bot as build_bot
 
 REPLY = "[旁白] 夜深了。\n[久遠] 「學弟。」\n[凜] 「哼。」"
 
@@ -331,3 +331,31 @@ def test_interrupted_turn_retracts_what_was_already_sent(tmp_path):
 
     asyncio.run(run())
     assert [e[3] for e in ch.log.deleted] == ["雨停了。"] and "回覆中斷了" in ch.log[-1][3]
+
+
+def test_send_failure_mid_stream_retracts_what_went_out(tmp_path):
+    dc, ch = make(tmp_path)
+    webhook = FakeWebhook(ch.log)
+
+    async def same_webhook(channel):
+        return webhook
+
+    class LongFirstBeat(StreamLLM):
+        def stream(self, system, history):
+            yield "[旁白] " + "長" * (MAX_TEXT + 10) + "\n[久遠] 「"
+            yield "學弟。」"
+
+    async def run():
+        await dc.handle(ch, "/play s", FakeUser())
+        before = list(ch.log)
+        dc.bot.llm = LongFirstBeat()
+        # 旁白那段拆成兩則，第二則送不出去
+        webhook.send = fail_on(webhook.send, 2)
+        dc._webhook = same_webhook
+        await dc.handle(ch, "早安", FakeUser())
+        return before
+
+    before = asyncio.run(run())
+    # 已送出的那則收回；不重跑一次 LLM 再送一遍
+    assert [e[3] for e in ch.log.deleted] == ["長" * MAX_TEXT]
+    assert ch.log[: len(before)] == before and len(ch.log) == len(before) + 1 and "回覆中斷了" in ch.log[-1][3]

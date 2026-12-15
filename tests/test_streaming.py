@@ -1,10 +1,10 @@
-import pytest
+
+from support import make_bot as build_bot
 
 from line_bot.content import Character, Scenario
 from line_bot.memory import NullMemory
 from line_bot.store import StoryStore
 from line_bot.story import Beat
-from support import make_bot as build_bot
 
 REPLY = "[旁白] 夜深了。\n[久遠] （抬頭）「學弟。」\n[凜] 「哼。」\n[久遠] 「呼呼呼。」"
 

@@ -1,7 +1,7 @@
 import logging
 import threading
+from collections.abc import Callable
 from concurrent.futures import Executor, ThreadPoolExecutor
-from typing import Callable
 
 from . import story as st
 from .llm import Provider

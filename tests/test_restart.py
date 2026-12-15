@@ -3,14 +3,15 @@
 import logging
 import threading
 
+from support import DeferredExecutor, ManualTimers
+from support import make_bot as build_bot
+
 from line_bot.bot import COMMANDS, HELP_TEXT, NO_STORY
 from line_bot.content import Character, Scenario
 from line_bot.memory import NullMemory
 from line_bot.memory.long_term import Mem0Memory
 from line_bot.store import StoryStore
 from line_bot.story import Beat
-from support import DeferredExecutor, ManualTimers
-from support import make_bot as build_bot
 
 REPLY = "[旁白] 夜深了。\n[久遠] 「學弟。」"
 

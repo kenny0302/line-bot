@@ -93,7 +93,7 @@ def create_app(settings: Settings | None = None, bot: Bot | None = None) -> Fast
             channels.append(TelegramChannel(bot, s.telegram_token, allowed_users=s.telegram_allowed_users))
         tasks = [asyncio.create_task(channel.start()) for channel in channels]
         yield
-        for channel, task in zip(channels, tasks):
+        for channel, task in zip(channels, tasks, strict=True):
             await channel.close()
             task.cancel()
 

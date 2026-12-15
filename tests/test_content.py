@@ -4,15 +4,14 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
+from support import make_bot as build_bot
 
-from line_bot import story as st
 from line_bot.app import create_app
 from line_bot.config import Settings
 from line_bot.content import Library
 from line_bot.memory import NullMemory
 from line_bot.store import StoryStore
 from line_bot.story import Beat
-from support import make_bot as build_bot
 
 DESC = "[Character Description]\n名字：測試獅\n- 口頭禪：「呵呵呵」\n稱呼玩家為「弟弟」"
 

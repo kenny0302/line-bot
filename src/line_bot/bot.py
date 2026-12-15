@@ -2,10 +2,10 @@ import hashlib
 import logging
 import threading
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import Callable
 
 from . import story as st
 from .avatars import MAX_PIXELS, ImageTooLarge, identicon, square_png
