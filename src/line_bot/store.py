@@ -206,6 +206,15 @@ class StoryStore:
             ).fetchall()
         return [(r[0], Message(r[1], r[2])) for r in rows]
 
+    def before(self, story_id: int, message_id: int, limit: int) -> list[Message]:
+        """message_id 之前的最後 limit 則對話（舊到新）。"""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT role, text FROM messages WHERE story_id = ? AND id < ? ORDER BY id DESC LIMIT ?",
+                (story_id, message_id, limit),
+            ).fetchall()
+        return [Message(*r) for r in reversed(rows)]
+
     def update_memorized(self, story_id: int, upto: int) -> None:
         with self._lock, self._db:
             self._db.execute("UPDATE stories SET memorized_upto = ? WHERE id = ?", (upto, story_id))

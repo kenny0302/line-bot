@@ -204,6 +204,23 @@ def test_normal_reply_is_not_logged_as_empty(caplog):
     assert caplog.text == ""
 
 
+def test_background_provider_shares_the_limit_and_skips_reasoning():
+    main = llm.create("openai_compat", "m", "k", base_url=OPENROUTER, thinking="high", max_parallel=1, max_context=20000)
+    background = main.for_background(None)
+    assert background.limiter is main.limiter
+    assert background.model == "m" and background._extra == {"reasoning": {"enabled": False}}
+    assert background.max_tokens < main.max_tokens and background.input_budget > main.input_budget
+    assert main.for_background("cheap").model == "cheap" and main.model == "m"
+
+
+def test_claude_background_requests_leave_effort_to_the_model():
+    main = llm.create("claude", api_key="k", effort="high")
+    background = main.for_background("claude-haiku-5-5")
+    assert background._params("s", [], {"format": 1})["output_config"] == {"format": 1}
+    assert background.model == "claude-haiku-5-5"
+    assert main._params("s", [], {})["output_config"] == {"effort": "high"}
+
+
 def test_create_requires_settings():
     with pytest.raises(ValueError):
         llm.create("openai_compat", model="m", api_key="k")

@@ -10,40 +10,19 @@ from .bot import Bot
 from .chronicle import Chronicler
 from .config import Settings
 from .content import Library
-from .memory import NullMemory
+from .memory import LongTermMemory, NullMemory
 from .store import StoryStore
-from .story import MEMORY_INSTRUCTIONS
 from .window import ContextWindow
 
 log = logging.getLogger(__name__)
 
 
-def build_memory(s: Settings, provider=None):
+def build_memory(s: Settings) -> LongTermMemory:
     if not s.memory_enabled:
         return NullMemory()
     from .memory.long_term import Mem0Memory
 
-    if s.llm_provider == "openai_compat":
-        # 記憶抽取與主對話走同一家，避免另一家的內容政策擋掉對話紀錄
-        llm_config = {"provider": "openai", "config": {
-            "model": s.memory_llm_model or s.llm_model, "api_key": s.llm_api_key,
-            "openai_base_url": s.llm_base_url, "max_tokens": 2000,
-        }}
-    else:
-        from .llm.claude import DEFAULT_MODEL
-
-        llm_config = {"provider": "anthropic", "config": {"model": s.memory_llm_model or s.llm_model or DEFAULT_MODEL, "max_tokens": 4000}}
-        if s.llm_api_key:
-            llm_config["config"]["api_key"] = s.llm_api_key
-
-    return Mem0Memory(
-        data_dir=s.data_dir,
-        llm_config=llm_config,
-        instructions=MEMORY_INSTRUCTIONS,
-        # 記憶抽取是背景的結構化輸出，不需要推理；開著只會變慢、佔掉輸出額度
-        no_thinking=s.llm_provider == "openai_compat",
-        limiter=getattr(provider, "limiter", None),
-    )
+    return Mem0Memory(s.data_dir)
 
 
 def create_app(settings: Settings | None = None, bot: Bot | None = None) -> FastAPI:
@@ -62,9 +41,11 @@ def create_app(settings: Settings | None = None, bot: Bot | None = None) -> Fast
             max_parallel=s.llm_max_parallel,
         )
         stories = StoryStore(s.data_dir / "story.db")
-        memory = build_memory(s, provider)
+        memory = build_memory(s)
         window = ContextWindow(s.history_turns, provider.input_budget)
-        chronicler = Chronicler(provider, stories, memory, window, delay=s.memory_delay)
+        # 記憶抽取與主對話走同一家，避免另一家的內容政策擋掉對話紀錄
+        extractor = provider.for_background(s.memory_llm_model) if s.memory_enabled else None
+        chronicler = Chronicler(provider, stories, memory, window, extractor, delay=s.memory_delay)
         bot = Bot(
             llm=provider,
             stories=stories,

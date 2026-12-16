@@ -71,11 +71,13 @@ class FakeMemory(NullMemory):
         self.limits.append(limit)
         return self.store.get((chat_id, story_id), [])[:limit]
 
-    def add(self, chat_id, story_id, messages):
+    def add(self, chat_id, story_id, facts):
         if self.fail_adds:
             self.fail_adds -= 1
             raise RuntimeError("llm busy")
-        self.store.setdefault((chat_id, story_id), []).extend(m.text for m in messages if m.role == "user")
+        self.store.setdefault((chat_id, story_id), []).extend(
+            f.removeprefix("[玩家] ") for f in facts if f.startswith("[玩家] ")
+        )
 
     def add_chapter(self, chat_id, story_id, text):
         self.chapters.setdefault((chat_id, story_id), []).append(text)
@@ -182,14 +184,14 @@ def test_continue_lets_npcs_act(bot, llm, mem):
     assert [b.speaker for b in beats] == ["旁白", "公主", "宰相"]
     assert texts(llm.history)[-1] == CONTINUE
     # 沒有玩家輸入時，用上一段劇情的結尾去找相關記憶
-    assert mem.queries == [CARD["opening_scene"][-200:]]
+    assert mem.queries[:1] == [CARD["opening_scene"][-200:]]
 
 
 def test_player_line_and_previous_reply_are_searched_separately(bot, llm, mem):
     bot.respond("/new 王城", "c")
     bot.respond("好", "c")
-    assert mem.queries == ["好", CARD["opening_scene"][-200:]]
-    assert mem.limits == [12, 12]
+    assert mem.queries[:2] == ["好", CARD["opening_scene"][-200:]]
+    assert mem.limits[:2] == [12, 12]
 
 
 def test_recall_keeps_the_best_of_both_searches(bot, llm, mem, monkeypatch):

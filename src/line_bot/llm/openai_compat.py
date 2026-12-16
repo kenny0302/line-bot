@@ -16,7 +16,7 @@ from . import DEFAULT_THINKING, THINKING_LEVELS, Message, Refused
 log = logging.getLogger(__name__)
 
 class Limiter:
-    """服務商的並行請求上限（例如 ArliAI 免費方案 1 個）：主對話與 mem0 共用，排隊執行並在超限時重試。"""
+    """服務商的並行請求上限（例如 ArliAI 免費方案 1 個）：主對話與背景工作共用，排隊執行並在超限時重試。"""
 
     def __init__(self, max_parallel: int | None):
         self._sem = threading.Semaphore(max_parallel) if max_parallel else None
@@ -45,9 +45,6 @@ class Limiter:
     def call(self, fn: Callable, *args, **kwargs):
         with self.slot():
             return self.retry(fn, *args, **kwargs)
-
-    def wrap(self, fn: Callable) -> Callable:
-        return lambda *args, **kwargs: self.call(fn, *args, **kwargs)
 
 
 BODY_TOKENS = 2048
@@ -144,6 +141,7 @@ class OpenAICompat:
             raise ValueError(f"thinking 必須是 {' / '.join(THINKING_LEVELS)}，收到 {thinking!r}")
         # 不用 SDK 自動重試：逾時重送時原請求仍在服務端排隊，會變成兩個並行請求
         self._client = openai.OpenAI(base_url=base_url, api_key=api_key, timeout=600, max_retries=0)
+        self._base_url, self._api_key, self._max_context = base_url, api_key, max_context
         self.model = model
         # 含推理的額度
         self.max_tokens = max_tokens + REASONING_TOKENS[thinking]
@@ -215,3 +213,14 @@ class OpenAICompat:
             hint = f"\n\n只輸出一個符合此 JSON Schema 的 JSON 物件，不要任何其他文字：\n{json.dumps(schema, ensure_ascii=False)}"
             text = self._create(system, [{"role": "user", "content": prompt + hint}])
         return extract_json(text)
+
+    def for_background(self, model: str | None) -> "OpenAICompat":
+        # 背景只要結構化的結果；開著推理只會變慢、佔掉輸出額度
+        return OpenAICompat(
+            self._base_url,
+            self._api_key,
+            model or self.model,
+            max_context=self._max_context,
+            thinking="off",
+            limiter=self.limiter,
+        )

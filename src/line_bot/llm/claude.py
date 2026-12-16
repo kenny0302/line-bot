@@ -1,3 +1,4 @@
+import copy
 import json
 from collections.abc import Iterator, Sequence
 from typing import Any
@@ -17,7 +18,7 @@ class Claude:
         # api_key 為 None 時 SDK 自行讀 ANTHROPIC_API_KEY 等憑證
         self._client = anthropic.Anthropic(api_key=api_key)
         self.model = model or DEFAULT_MODEL
-        self.effort = effort or "medium"
+        self.effort: str | None = effort or "medium"
 
     def _params(self, system: str, messages: list[dict], output_config: dict[str, Any]) -> dict:
         return dict(
@@ -25,7 +26,7 @@ class Claude:
             max_tokens=16000,
             system=system,
             messages=messages,
-            output_config={"effort": self.effort, **output_config},
+            output_config={**({"effort": self.effort} if self.effort else {}), **output_config},
             # 對話只會在尾端追加，自動快取前綴（角色卡 + 歷史）
             cache_control={"type": "ephemeral"},
             # 被安全分類器拒答時由伺服器依類別自動改派其他模型
@@ -56,3 +57,10 @@ class Claude:
             {"format": {"type": "json_schema", "schema": schema}},
         )
         return json.loads(text)
+
+    def for_background(self, model: str | None) -> "Claude":
+        other = copy.copy(self)
+        other.model = model or self.model
+        # 便宜的舊模型不接受 effort，交給各模型的預設值
+        other.effort = None
+        return other

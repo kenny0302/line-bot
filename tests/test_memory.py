@@ -52,8 +52,7 @@ def open_memory(tmp_path, monkeypatch):
         # 本機 qdrant 一次只能開一個
         while opened:
             opened.pop()._mem.vector_store.client.close()
-        llm = {"provider": "openai", "config": {"model": "unused", "api_key": "unused"}}
-        opened.append(Mem0Memory(data_dir=tmp_path, llm_config=llm, instructions=""))
+        opened.append(Mem0Memory(tmp_path))
         return opened[-1]
 
     yield open_
@@ -78,6 +77,52 @@ def test_text_is_embedded_in_simplified_but_returned_as_written(open_memory):
     memory.add_chapter("c", 1, KEY)
     assert memory.search_chapters("c", 1, "鑰匙") == [KEY]
     assert SameVector.seen == ["沈砚把青铜钥匙交给玩家，约定七日后在盐仓碰面。", "钥匙"]
+
+
+def test_same_fact_is_stored_once_per_story(open_memory):
+    memory = open_memory()
+    memory.add("c", 1, [FILLER[0], KEY])
+    memory.add("c", 1, [KEY, FILLER[1], FILLER[1]])
+    memory.add("c", 2, [KEY])
+    assert sorted(memory.list("c", 1)) == sorted([FILLER[0], KEY, FILLER[1]])
+    assert memory.list("c", 2) == [KEY]
+    # 事實和章節紀錄分開放
+    assert memory.search_chapters("c", 1, "鑰匙") == []
+
+
+def test_storing_facts_never_calls_mem0s_own_llm(open_memory, monkeypatch):
+    memory = open_memory()
+    monkeypatch.setattr(memory._mem.llm, "generate_response", lambda *a, **k: pytest.fail("不該經過 mem0 的 LLM"))
+    memory.add("c", 1, [KEY])
+    memory.add_chapter("c", 1, KEY)
+
+
+def test_recall_does_not_wait_for_extraction(open_memory, tmp_path):
+    from threading import Thread
+
+    from support import EchoFacts, make_bot
+
+    from line_bot.card import Card
+    from line_bot.store import StoryStore
+
+    memory, found, finished = open_memory(), [], []
+
+    class Slow(EchoFacts):
+        def structured(self, system, prompt, schema):
+            # 抽取還在等模型時，另一輪對話要找記憶
+            other = Thread(target=lambda: found.append(memory.search_chapters("c", 1, "鑰匙")), daemon=True)
+            other.start()
+            other.join(timeout=5)
+            finished.append(not other.is_alive())
+            return super().structured(system, prompt, schema)
+
+    llm = SimpleNamespace(chat=lambda system, history: "[公主] 好")
+    memory.add_chapter("c", 1, KEY)
+    b = make_bot(llm, StoryStore(tmp_path / "s.db"), memory, extractor=Slow())
+    b.stories.start("c", Card.from_dict({"title": "t", "cast": [{"name": "公主"}]}))
+    b.respond("早安", "c")
+    assert finished == [True] and found == [[KEY]]
+    assert sorted(memory.list("c", 1)) == ["[公主] 好", "[玩家] 早安"]
 
 
 def test_keywords_keep_latin_words_and_single_characters():

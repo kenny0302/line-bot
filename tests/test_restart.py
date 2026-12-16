@@ -30,7 +30,7 @@ class RecordingMemory(NullMemory):
         self.added: list[tuple[str, int]] = []
         self.fail = None
 
-    def add(self, chat_id, story_id, messages):
+    def add(self, chat_id, story_id, facts):
         self.added.append((chat_id, story_id))
 
     def forget(self, chat_id, story_id):

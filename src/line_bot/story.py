@@ -98,15 +98,39 @@ ROLEPLAY_SYSTEM = f"""你是一部沈浸式互動小說的導演兼旁白，同�
 
 {SCRIPT_FORMAT}"""
 
-MEMORY_INSTRUCTIONS = """這是一部多角色互動小說的對話紀錄（user 是玩家；assistant 是旁白與多位 NPC，以 [角色名] 標示）。請擷取之後劇情需要長期記住的事實，例如：
+FACTS_SCHEMA = {
+    "type": "object",
+    "properties": {"facts": {"type": "array", "items": {"type": "string"}, "description": "新的事實，沒有就給空陣列"}},
+    "required": ["facts"],
+    "additionalProperties": False,
+}
+
+FACTS_SYSTEM = """你負責替多角色互動小說記下之後劇情需要長期記住的事實。一律使用繁體中文。
+對話紀錄中 [玩家] 是玩家的話，其餘是旁白與多位 NPC，以 [角色名] 標示。請擷取：
 - 已發生的關鍵事件與轉折
 - 玩家與 NPC、以及 NPC 彼此之間的關係變化、情感、承諾、衝突與約定
 - 誰知道什麼、誰對誰隱瞞了什麼（資訊不對稱）
 - 玩家角色的身分、外貌、能力、持有物品與喜好
 - 新登場的人物、地點、組織、物品與其設定
 - 尚未解決的伏筆、謎團與各角色的目標
-每條只記一件事，用簡潔的繁體中文、第三人稱陳述並寫出人名。
+每條只記一件事，單獨讀也看得懂：用簡潔的第三人稱陳述並寫出人名，不用代稱，保留時間、地點、數量等細節。
 不要記錄：一次性的動作、表情、站位與場景描寫；寒暄；對之後劇情沒有影響的內容；文中沒有明確寫出的推測。不確定就不要記。"""
+
+FACTS_PROMPT = """從「新劇情」擷取要長期記住的事實。
+- 「已經記住的事實」裡有的不要重複；同一件事有了新的發展才記，並寫出變化後的結果。
+- 「前文」只用來看懂新劇情裡的人和事，不要從中擷取。
+
+<已經記住的事實>
+{known}
+</已經記住的事實>
+
+<前文>
+{before}
+</前文>
+
+<新劇情>
+{transcript}
+</新劇情>"""
 
 SUMMARY_SYSTEM = "你是小說編輯，負責維護多角色互動小說的前情提要。一律使用繁體中文。"
 
@@ -195,7 +219,7 @@ def create_npc(llm: Provider, card: "Card", summary: str, idea: str) -> dict:
     return llm.structured(CARD_SYSTEM, prompt, NPC_SCHEMA)
 
 
-def transcript(msgs: list[Message]) -> str:
+def transcript(msgs: Sequence[Message]) -> str:
     return "\n\n".join(f"[玩家] {m.text}" if m.role == "user" else m.text for m in msgs)
 
 
@@ -215,3 +239,18 @@ def summary_request(summary: str, msgs: list[Message]) -> str:
 
 def summarize(llm: Provider, summary: str, msgs: list[Message]) -> str:
     return llm.chat(SUMMARY_SYSTEM, [Message("user", summary_prompt(summary, msgs))])
+
+
+def extract_facts(
+    llm: Provider, known: Sequence[str], before: Sequence[Message], msgs: Sequence[Message]
+) -> list[str]:
+    """從 msgs 擷取值得長期記住的新事實；模型的輸出不合格時丟 ValueError，不當成「沒有事實」。"""
+    prompt = FACTS_PROMPT.format(
+        known="\n".join(f"- {k}" for k in known) or "（尚無）",
+        before=transcript(before) or "（無）",
+        transcript=transcript(msgs),
+    )
+    facts = llm.structured(FACTS_SYSTEM, prompt, FACTS_SCHEMA).get("facts")
+    if not isinstance(facts, list) or not all(isinstance(f, str) for f in facts):
+        raise ValueError(f"記憶抽取的格式不對：{facts!r}")
+    return [f.strip() for f in facts if f.strip()]

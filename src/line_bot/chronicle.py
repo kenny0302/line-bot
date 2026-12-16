@@ -4,7 +4,7 @@ from collections.abc import Callable
 from concurrent.futures import Executor, ThreadPoolExecutor
 
 from . import story as st
-from .llm import Message, Provider
+from .llm import Message, Provider, Refused
 from .memory import LongTermMemory
 from .store import StoryStore
 from .window import ContextWindow
@@ -13,6 +13,11 @@ log = logging.getLogger(__name__)
 
 # 一次交給記憶抽取的訊息數（三輪左右），補做積壓時不會超出模型的 context
 MEMORY_BATCH = 6
+# 抽取時一併附上的前文（一輪），用來看懂代名詞；以及附上的相關舊記憶數，用來避免重複
+MEMORY_LEAD_IN = 2
+MEMORY_KNOWN = 10
+# 同一段對話的抽取結果連續這麼多次不合格就跳過，不讓它擋住後面的對話
+MEMORY_ATTEMPTS = 3
 # 章節紀錄寫失敗時的總嘗試次數；前情提要存檔後就不會再回頭補這一段
 CHAPTER_ATTEMPTS = 2
 
@@ -30,6 +35,7 @@ class Chronicler:
         stories: StoryStore,
         memory: LongTermMemory,
         window: ContextWindow,
+        extractor: Provider | None = None,
         delay: float = 0,
         executor: Executor | None = None,
         timer: Callable[..., threading.Timer] = threading.Timer,
@@ -38,6 +44,10 @@ class Chronicler:
         self.stories = stories
         self.memory = memory
         self.window = window
+        # 抽取長期記憶用的模型；None 表示沒有開長期記憶
+        self.extractor = extractor
+        # 抽取不合格的次數：（故事、這批第一則訊息的 id）→ 次數
+        self._invalid: dict[tuple[int, int], int] = {}
         # >0 時等聊天室閒置這麼多秒才整理，避免與下一輪對話搶並行額度
         self.delay = delay
         # 單一 worker：佇列順序就是執行順序
@@ -113,10 +123,31 @@ class Chronicler:
             log.exception("summarize failed")
 
     def _memorize(self, chat_id: str, story_id: int) -> None:
-        """把還沒進長期記憶的對話分批交給記憶層；成功才推進進度，失敗的留到下一輪或重啟後再補。"""
+        """把還沒進長期記憶的對話分批抽成事實存起來；成功才推進進度，失敗的留到下一輪或重啟後再補。"""
         while batch := self.stories.unmemorized(story_id, MEMORY_BATCH):
-            self.memory.add(chat_id, story_id, [m for _, m in batch])
+            if self.extractor and (facts := self._extract(chat_id, story_id, batch)):
+                self.memory.add(chat_id, story_id, facts)
             self.stories.update_memorized(story_id, batch[-1][0])
+
+    def _extract(self, chat_id: str, story_id: int, batch: list[tuple[int, Message]]) -> list[str]:
+        first, msgs = batch[0][0], [m for _, m in batch]
+        known = self.memory.search(chat_id, story_id, st.transcript(msgs), limit=MEMORY_KNOWN)
+        before = self.stories.before(story_id, first, MEMORY_LEAD_IN)
+        key = (story_id, first)
+        try:
+            facts = st.extract_facts(self.extractor, known, before, msgs)
+        except Refused:
+            # 同一段再送也是拒答
+            log.warning("story %s：模型拒絕抽取第 %d 則起的對話，這段不進長期記憶", story_id, first)
+            facts = []
+        except ValueError:
+            self._invalid[key] = self._invalid.get(key, 0) + 1
+            if self._invalid[key] < MEMORY_ATTEMPTS:
+                raise
+            log.exception("story %s：第 %d 則起的對話抽取 %d 次都不合格，跳過", story_id, first, MEMORY_ATTEMPTS)
+            facts = []
+        self._invalid.pop(key, None)
+        return facts
 
     def _fold(self, story_id: int) -> None:
         """把放不下的舊對話併入前情提要，直到 ContextWindow 說不必再併。"""

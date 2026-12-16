@@ -11,8 +11,9 @@
 | Reply | `Bot.respond` 的回傳：還沒送出的 beats 加上 kind。`story` 是新的劇情回覆，`retry` 取代上一段劇情回覆，`notice` 是指令回覆與開場白，`failed` 表示這輪沒完成、故事沒變，串流中已送出的段落不算數。 |
 | 前情提要（summary / recap） | 較舊的對話壓縮成的滾動摘要。 |
 | chapter（章節紀錄） | 每次摘要時同一段原文另存的一則紀錄，之後依相關度取回。 |
-| 長期記憶（memories） | mem0 從對話抽取的事實。被 `/retry` 取代的回覆抽出的事實不會刪除，新回覆會再抽一次。 |
+| 長期記憶（memories） | 模型從對話抽取的事實，存在 mem0。被 `/retry` 取代的回覆抽出的事實不會刪除，新回覆會再抽一次。 |
 | watermark（進度） | `memorized_upto`、`summarized_upto`：已整理進長期記憶、前情提要的最後一則訊息 id。 |
+| ContextWindow | `window.py`：決定每一輪送哪些內容給模型，以及舊對話何時併入前情提要。還沒併入的對話一定會送出。 |
 | Chronicler | 一輪結束後在背景整理長期記憶、前情提要、章節紀錄的 module，也負責倒回與清除。 |
 | 指令表（`COMMANDS`） | `bot.py` 裡所有指令的唯一清單；`/help`、平台選單與分派都由它產生。 |
 | ChannelSession | `session.py`：平台無關的一輪處理。 |

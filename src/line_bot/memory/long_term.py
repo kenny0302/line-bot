@@ -1,23 +1,22 @@
 """長期（永久）記憶：每個故事各自保存劇情事實，跨重啟。"""
 
-import functools
-import logging
+import hashlib
 import os
 import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol
 
-from ..llm import Message
 from ..zh import to_traditional
 from . import zh_index
-
-log = logging.getLogger(__name__)
 
 
 class LongTermMemory(Protocol):
     def search(self, chat_id: str, story_id: int, query: str, limit: int = 8) -> list[str]: ...
-    def add(self, chat_id: str, story_id: int, messages: Sequence[Message]) -> None: ...
+    def add(self, chat_id: str, story_id: int, facts: Sequence[str]) -> None:
+        """存下幾條事實；已經有一模一樣的就略過，所以中途失敗可以整批重來。"""
+        ...
+
     def add_chapter(self, chat_id: str, story_id: int, text: str) -> None: ...
     def search_chapters(self, chat_id: str, story_id: int, query: str, limit: int = 2) -> list[str]: ...
     def forget(self, chat_id: str, story_id: int) -> None:
@@ -38,7 +37,7 @@ class NullMemory:
     def search(self, chat_id: str, story_id: int, query: str, limit: int = 8) -> list[str]:
         return []
 
-    def add(self, chat_id: str, story_id: int, messages: Sequence[Message]) -> None:
+    def add(self, chat_id: str, story_id: int, facts: Sequence[str]) -> None:
         pass
 
     def forget(self, chat_id: str, story_id: int) -> None:
@@ -56,17 +55,12 @@ def _texts(result) -> list[str]:
 class Mem0Memory:
     """mem0 + 本機 fastembed embedding + qdrant on-disk；以 user_id=聊天室、run_id=故事 劃分範圍。
 
+    只用 mem0 存取與檢索，抽取事實在 story.extract_facts，不經過 mem0 的 LLM。
+
     qdrant 本機模式不保證多執行緒安全，所有操作以同一把鎖序列化。
     """
 
-    def __init__(
-        self,
-        data_dir: Path,
-        llm_config: dict,
-        instructions: str,
-        no_thinking: bool = False,
-        limiter=None,
-    ):
+    def __init__(self, data_dir: Path):
         # fastembed 預設快取在系統 temp，重開機可能被清掉
         os.environ.setdefault("FASTEMBED_CACHE_PATH", str(data_dir / "models"))
         # mem0 預設會送使用遙測到 PostHog
@@ -78,7 +72,8 @@ class Mem0Memory:
         data_dir.mkdir(parents=True, exist_ok=True)
         self._mem = Memory.from_config(
             {
-                "llm": llm_config,
+                # mem0 一定要有 LLM 設定，但所有寫入都是 infer=False，不會呼叫到
+                "llm": {"provider": "openai", "config": {"model": "unused", "api_key": "unused"}},
                 "embedder": {"provider": "fastembed", "config": {"model": zh_index.EMBED_MODEL, "embedding_dims": dims}},
                 "vector_store": {
                     "provider": "qdrant",
@@ -90,24 +85,10 @@ class Mem0Memory:
                     },
                 },
                 "history_db_path": str(data_dir / "mem0_history.db"),
-                "custom_instructions": instructions,
             }
         )
         zh_index.install(self._mem)
         zh_index.migrate(self._mem)
-        client = getattr(self._mem.llm, "client", None)
-        if client is not None and (no_thinking or limiter):
-            # 同主對話：關掉 SDK 自動重試，避免逾時重送造成重複的並行請求
-            client = self._mem.llm.client = client.with_options(max_retries=0, timeout=600)
-            # mem0 的 OpenAI 設定不能帶 extra_body / 並行控制，直接包住它的 client
-            create = client.chat.completions.create
-            if no_thinking:
-                from ..llm.openai_compat import reasoning_fallback, thinking_body
-
-                # 與主對話用同一套關閉思考的參數（依服務商而不同）
-                base_url = llm_config.get("config", {}).get("openai_base_url")
-                create = functools.partial(reasoning_fallback(create), extra_body=thinking_body("off", base_url))
-            client.chat.completions.create = limiter.wrap(create) if limiter else create
         self._lock = threading.Lock()
 
     @staticmethod
@@ -118,9 +99,17 @@ class Mem0Memory:
         with self._lock:
             return _texts(self._mem.search(query, top_k=limit, filters=self._scope(chat_id, story_id)))
 
-    def add(self, chat_id: str, story_id: int, messages: Sequence[Message]) -> None:
+    def _store(self, text: str, scope: dict) -> None:
+        # infer=False：原文直接存
+        self._mem.add([{"role": "assistant", "content": text}], infer=False, **scope)
+
+    def add(self, chat_id: str, story_id: int, facts: Sequence[str]) -> None:
+        scope = self._scope(chat_id, story_id)
         with self._lock:
-            self._mem.add([{"role": m.role, "content": m.text} for m in messages], **self._scope(chat_id, story_id))
+            for fact in facts:
+                same = {**scope, "hash": hashlib.md5(fact.encode()).hexdigest()}
+                if not self._mem.get_all(filters=same, top_k=1)["results"]:
+                    self._store(fact, scope)
 
     @staticmethod
     def _chapter_scope(chat_id: str, story_id: int) -> dict:
@@ -129,8 +118,7 @@ class Mem0Memory:
 
     def add_chapter(self, chat_id: str, story_id: int, text: str) -> None:
         with self._lock:
-            # infer=False：原文直接存，不再經 LLM 抽取
-            self._mem.add([{"role": "assistant", "content": text}], infer=False, **self._chapter_scope(chat_id, story_id))
+            self._store(text, self._chapter_scope(chat_id, story_id))
 
     def search_chapters(self, chat_id: str, story_id: int, query: str, limit: int = 2) -> list[str]:
         with self._lock:

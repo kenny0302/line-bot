@@ -31,7 +31,11 @@ class Provider(Protocol):
         ...
 
     def structured(self, system: str, prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
-        """回傳符合 JSON schema 的物件。"""
+        """回傳符合 JSON schema 的物件；模型的輸出不是完整的 JSON 時丟 ValueError。"""
+        ...
+
+    def for_background(self, model: str | None) -> "Provider":
+        """同一家服務、共用並行額度，給背景的結構化工作用：不推理或用最省的方式。model 為 None 時同主對話。"""
         ...
 
 

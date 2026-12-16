@@ -71,18 +71,18 @@ messages: 尚未摘要的近期原文 ... + [相關章節紀錄 + 相關記憶 +
 |---|---|---|
 | 設定 | 世界觀、玩家身分、NPC 陣容 | SQLite `data/story.db` |
 | 完整對話 | 每一則原文，永不刪除 | SQLite `data/story.db` |
-| 近期原文 | 最近 `CHAT_HISTORY_TURNS`～2 倍輪；`LLM_MAX_CONTEXT` 有限時依字數裁剪 | 由對話表讀出 |
+| 近期原文 | 還沒併入前情提要的全部對話，約最近 `CHAT_HISTORY_TURNS`～2 倍輪；`LLM_MAX_CONTEXT` 較小時更少 | 由對話表讀出 |
 | 前情提要 | 原文超過門檻時，背景把較舊部分壓縮進摘要 | SQLite |
 | 章節紀錄 | 舊原文併入前情提要時，同一段另寫一則 400 字以內的紀錄，原文直接存、不再重壓；回覆前取最相關 2 則 | qdrant（`run_id=故事:chapter`） |
-| 劇情記憶 | mem0 抽取事件、關係、承諾、伏筆、新人物地點；回覆前以語意＋關鍵字搜尋最相關 12 筆 | qdrant `data/qdrant`（fastembed 本機 embedding） |
+| 劇情記憶 | 模型抽取事件、關係、承諾、伏筆、新人物地點；回覆前以語意＋關鍵字搜尋最相關 12 筆 | qdrant `data/qdrant`（fastembed 本機 embedding） |
 
 - 前情提要只有 1200 字、每次都重壓，越舊的細節越模糊；章節紀錄補的就是這一塊。還沒摘要過的故事沒有章節紀錄。
 - 用「玩家這句話」和「上一段回覆的結尾」各搜一次，依名次輪流合併，短句也找得到相關的事；`/continue` 用上一段回覆的結尾去找。
 - 檢索針對中文調整（`memory/zh_index.py`）：embedding 用 `BAAI/bge-small-zh-v1.5`（一次讀 512 tokens，放得下整則章節紀錄），關鍵字以相鄰兩字為一組比對。換模型或改斷詞時要一起換 `COLLECTION` 名稱，啟動時會自動重建索引並刪除舊索引，升級前請先備份。
 - 相關記憶與章節紀錄附在最新訊息而非 system，前面的歷史保持不變，可吃 prompt cache。
 - mem0 以 `user_id=頻道`、`run_id=故事` 劃分，故事之間互不干擾。
-- 記憶抽取與摘要在單一背景 worker 依序執行；`MEMORY_DELAY_SECONDS>0` 時等頻道閒置才整理（服務商並行數少時避免搶名額）。
-- 每個故事記錄「已整理進記憶到第幾則」（`stories.memorized_upto`），抽取成功才往前推。抽取失敗、或還在等閒置就被重啟的對話，下一輪或下次啟動時會補做。升級時既有對話視為已整理，不會整批重抽。
+- 記憶抽取與摘要在單一背景 worker 依序執行；`MEMORY_DELAY_SECONDS>0` 時等頻道閒置才整理（服務商並行數少時避免搶名額）；對話快超出 context 時，前情提要不等閒置。
+- 每個故事記錄「已整理進記憶到第幾則」（`stories.memorized_upto`），抽取成功才往前推。抽取失敗、或還在等閒置就被重啟的對話，下一輪或下次啟動時會補做；模型拒答、或同一段連續 3 次回傳不合格的內容時，跳過那一段並記在 log。升級時既有對話視為已整理，不會整批重抽。
 - `data/` 就是全部的故事與記憶，請定期備份。
 
 ## 設定
@@ -104,7 +104,7 @@ uv run line-bot            # 讀 .env，連上 Discord / Telegram，HTTP 聽 POR
 `src/line_bot/llm/__init__.py` 定義 `Provider`（`chat`、`stream`、`structured`）。內建：
 
 - `claude`（預設 `claude-opus-5-5`，`LLM_EFFORT` 預設 `medium`）
-- `openai_compat`：ArliAI、OpenRouter、NovelAI、vLLM 等，設 `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`；`LLM_MAX_CONTEXT` 有限時自動裁剪歷史；`LLM_MAX_PARALLEL` 限制並行請求（主對話與 mem0 共用、超限自動重試）；推理模型的思考強度用 `LLM_THINKING` 設定（`off`／`low`／`medium`／`high`，預設 `medium`；OpenRouter 可分強度，vLLM 系只有開關；記憶抽取固定關閉）；簡體字自動轉繁體。
+- `openai_compat`：ArliAI、OpenRouter、NovelAI、vLLM 等，設 `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`；`LLM_MAX_CONTEXT` 是模型的 context 大小，越小就越早把舊對話併入前情提要；`LLM_MAX_PARALLEL` 限制並行請求（主對話與背景整理共用、超限自動重試）；推理模型的思考強度用 `LLM_THINKING` 設定（`off`／`low`／`medium`／`high`，預設 `medium`；OpenRouter 可分強度，vLLM 系只有開關；記憶抽取固定關閉）；簡體字自動轉繁體。
 
 主對話、記憶抽取、前情提要走同一家服務商（避免另一家的內容政策擋掉對話紀錄）；記憶抽取可用 `MEMORY_LLM_MODEL` 改用較便宜的模型。
 
@@ -146,13 +146,15 @@ src/line_bot/
   bot.py               指令、對話流程、串流拆段
   chronicle.py         每輪結束後的背景整理：長期記憶、前情提要、章節紀錄
   card.py              故事設定（Card）：陣容、頭像、開場、給導演與玩家看的設定文字
+  window.py            context 視窗：每輪送哪些內容、舊對話何時併入前情提要
+  zh.py                簡繁轉換（含串流）
   story.py             陣容 schema、劇本格式解析、導演 / 摘要 / 記憶抽取提示詞
   store.py             SQLite：故事、角色卡、完整對話、前情提要
   content.py           角色庫 / 劇本載入
   avatars.py           頭像轉檔、自動圖案頭像
   config.py            環境變數
   llm/                 Provider 介面 + Claude / OpenAI 相容實作
-  memory/              mem0 長期劇情記憶
+  memory/              長期劇情記憶的存取與檢索（mem0 + qdrant）
 content/               角色卡與劇本（YAML）
 deploy/                docker-compose、Caddyfile、install / bundle / backup / remote-deploy / push-env / health
 scripts/               check.sh（lint + 測試）、mutate.py（確認測試抓得到刻意改壞的程式）

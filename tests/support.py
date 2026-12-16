@@ -2,6 +2,7 @@
 
 from concurrent.futures import Future
 
+from line_bot import story as st
 from line_bot.bot import Bot
 from line_bot.chronicle import Chronicler
 from line_bot.memory import NullMemory
@@ -94,7 +95,23 @@ def fail_on(call, n, error=None, when=None):
     return wrapped
 
 
-def make_bot(llm, stories, memory=None, *, history_turns=10, delay=0, executor=None, timer=None, **kw) -> Bot:
+class EchoFacts:
+    """抽取事實的模型替身：把「新劇情」裡的每一則原樣當成一條事實。"""
+
+    def __init__(self):
+        self.prompts: list[str] = []
+
+    def structured(self, system, prompt, schema):
+        assert schema is st.FACTS_SCHEMA
+        self.prompts.append(prompt)
+        return {"facts": prompt.split("<新劇情>\n")[1].split("\n</新劇情>")[0].split("\n\n")}
+
+
+def make_bot(
+    llm, stories, memory=None, *, history_turns=10, delay=0, executor=None, timer=None, extractor=None, **kw
+) -> Bot:
+    """給了 memory 就會抽取事實，預設用 EchoFacts。"""
+    extractor = extractor or (EchoFacts() if memory else None)
     memory = memory or NullMemory()
     # 測試用的模型多半不限 context，沒寫就當作不限
     window = ContextWindow(history_turns, getattr(llm, "input_budget", None))
@@ -103,6 +120,7 @@ def make_bot(llm, stories, memory=None, *, history_turns=10, delay=0, executor=N
         stories,
         memory,
         window,
+        extractor,
         delay=delay,
         executor=executor or SerialExecutor(),
         **({"timer": timer} if timer else {}),

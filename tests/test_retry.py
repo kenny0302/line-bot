@@ -36,8 +36,8 @@ class RecordingMemory(NullMemory):
     def __init__(self):
         self.added: list[list[str]] = []
 
-    def add(self, chat_id, story_id, messages):
-        self.added.append([m.text for m in messages])
+    def add(self, chat_id, story_id, facts):
+        self.added.append(list(facts))
 
 
 def make(tmp_path, llm, memory=None):
@@ -153,20 +153,20 @@ def test_replaced_turn_is_memorized_again(tmp_path):
     b = make(tmp_path, ScriptedLLM(FIRST, SECOND), mem)
     b.respond("早安", "c")
     # 第一輪整理時連開場白一起送
-    assert mem.added == [["[久遠] 開場", "早安", FIRST]]
+    assert mem.added == [["[久遠] 開場", "[玩家] 早安", FIRST]]
 
     b.respond("/retry", "c")
 
     # 舊回覆已整理進記憶：把這一輪用新回覆再整理一次，否則記憶裡只有被取代的版本
-    assert mem.added[-1] == ["早安", SECOND]
+    assert mem.added[-1] == ["[玩家] 早安", SECOND]
     s = b.stories.active("c")
     assert b.stories.unmemorized(s.id, 10) == []
 
 
 def test_retry_while_the_old_reply_is_being_memorized(tmp_path):
     class SlowMemory(RecordingMemory):
-        def add(self, chat_id, story_id, messages):
-            super().add(chat_id, story_id, messages)
+        def add(self, chat_id, story_id, facts):
+            super().add(chat_id, story_id, facts)
             if len(self.added) == 1:
                 b.respond("/retry", "c")  # 抽取還在進行時，玩家按了 /retry
 
@@ -175,7 +175,7 @@ def test_retry_while_the_old_reply_is_being_memorized(tmp_path):
     b.respond("早安", "c")
 
     # 進行中的抽取結束後才倒回進度，新回覆不會被跳過
-    assert mem.added == [["[久遠] 開場", "早安", FIRST], ["早安", SECOND]]
+    assert mem.added == [["[久遠] 開場", "[玩家] 早安", FIRST], ["[玩家] 早安", SECOND]]
     assert b.stories.unmemorized(b.stories.active("c").id, 10) == []
 
 
