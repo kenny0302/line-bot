@@ -77,7 +77,7 @@ def test_background_work_keeps_names(tmp_path):
         def __init__(self):
             self.facts, self.chapters = [], []
 
-        def add(self, chat_id, story_id, facts):
+        def add(self, chat_id, story_id, facts, source):
             self.facts.extend(facts)
 
         def add_chapter(self, chat_id, story_id, text):

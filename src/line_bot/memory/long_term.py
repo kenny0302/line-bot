@@ -12,8 +12,13 @@ from . import zh_index
 
 class LongTermMemory(Protocol):
     def search(self, chat_id: str, story_id: int, query: str, limit: int = 8) -> list[str]: ...
-    def add(self, chat_id: str, story_id: int, facts: Sequence[str]) -> None:
-        """存下幾條事實；已經有一模一樣的就略過，所以中途失敗可以整批重來。"""
+    def add(self, chat_id: str, story_id: int, facts: Sequence[str], source: tuple[int, int]) -> None:
+        """存下幾條事實；已經有一模一樣的就略過，所以中途失敗可以整批重來。
+        source 是它們從哪一段對話抽出來的（第一則與最後一則訊息的 id）。"""
+        ...
+
+    def retract(self, chat_id: str, story_id: int, from_message_id: int) -> int | None:
+        """刪除來源包含 from_message_id 或更後面對話的事實；回傳這些來源最早的訊息 id，沒有刪就是 None。"""
         ...
 
     def add_chapter(self, chat_id: str, story_id: int, text: str) -> None: ...
@@ -36,8 +41,11 @@ class NullMemory:
     def search(self, chat_id: str, story_id: int, query: str, limit: int = 8) -> list[str]:
         return []
 
-    def add(self, chat_id: str, story_id: int, facts: Sequence[str]) -> None:
+    def add(self, chat_id: str, story_id: int, facts: Sequence[str], source: tuple[int, int]) -> None:
         pass
+
+    def retract(self, chat_id: str, story_id: int, from_message_id: int) -> int | None:
+        return None
 
     def forget(self, chat_id: str, story_id: int) -> None:
         pass
@@ -98,17 +106,25 @@ class Mem0Memory:
         with self._lock:
             return _texts(self._mem.search(query, top_k=limit, filters=self._scope(chat_id, story_id)))
 
-    def _store(self, text: str, scope: dict) -> None:
+    def _store(self, text: str, scope: dict, metadata: dict | None = None) -> None:
         # infer=False：原文直接存
-        self._mem.add([{"role": "assistant", "content": text}], infer=False, **scope)
+        self._mem.add([{"role": "assistant", "content": text}], infer=False, metadata=metadata, **scope)
 
-    def add(self, chat_id: str, story_id: int, facts: Sequence[str]) -> None:
+    def add(self, chat_id: str, story_id: int, facts: Sequence[str], source: tuple[int, int]) -> None:
         scope = self._scope(chat_id, story_id)
         with self._lock:
             for fact in facts:
                 same = {**scope, "hash": hashlib.md5(fact.encode()).hexdigest()}
                 if not self._mem.get_all(filters=same, top_k=1)["results"]:
-                    self._store(fact, scope)
+                    self._store(fact, scope, {"source_first": source[0], "source_last": source[1]})
+
+    def retract(self, chat_id: str, story_id: int, from_message_id: int) -> int | None:
+        filters = {**self._scope(chat_id, story_id), "source_last": {"gte": from_message_id}}
+        with self._lock:
+            found = self._mem.get_all(filters=filters, top_k=200)["results"]
+            for item in found:
+                self._mem.delete(item["id"])
+        return min((item["metadata"]["source_first"] for item in found), default=None)
 
     @staticmethod
     def _chapter_scope(chat_id: str, story_id: int) -> dict:

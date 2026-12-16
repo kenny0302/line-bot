@@ -81,6 +81,11 @@ class Chronicler:
         self._queue.submit(self._rewind, story_id, from_message_id - 1)
         self.turn_finished(chat_id, story_id)
 
+    def turn_undone(self, chat_id: str, story_id: int, from_message_id: int) -> None:
+        """from_message_id 起的對話被收回了（/undo）：從它們抽出的長期記憶也刪除。"""
+        # 排在佇列裡：正在抽取這一輪的話，先等它存完才刪得到
+        self._queue.submit(self._retract, chat_id, story_id, from_message_id)
+
     def forget(self, chat_id: str, story_id: int) -> None:
         """故事被刪除：取消等待中的整理，並清掉它的長期記憶。"""
         with self._lock:
@@ -105,6 +110,15 @@ class Chronicler:
         except Exception:
             log.exception("memory rewind failed")
 
+    def _retract(self, chat_id: str, story_id: int, from_message_id: int) -> None:
+        try:
+            first = self.memory.retract(chat_id, story_id, from_message_id)
+            if first is not None:
+                # 同一批裡還有沒被收回的對話，下次整理時重新抽取
+                self.stories.rewind_memorized(story_id, first - 1)
+        except Exception:
+            log.exception("memory retract failed")
+
     def _forget(self, chat_id: str, story_id: int) -> None:
         try:
             self.memory.forget(chat_id, story_id)
@@ -128,7 +142,7 @@ class Chronicler:
         """把還沒進長期記憶的對話分批抽成事實存起來；成功才推進進度，失敗的留到下一輪或重啟後再補。"""
         while (s := self.stories.get(story_id)) and (batch := self.stories.unmemorized(story_id, MEMORY_BATCH)):
             if self.extractor and (facts := self._extract(s, batch)):
-                self.memory.add(chat_id, story_id, facts)
+                self.memory.add(chat_id, story_id, facts, (batch[0][0], batch[-1][0]))
             self.stories.update_memorized(story_id, batch[-1][0])
 
     def _extract(self, s: Story, batch: list[tuple[int, Message]]) -> list[str]:
@@ -162,6 +176,9 @@ class Chronicler:
             summary = st.summarize(self.llm, s.card, s.summary, msgs)
             if not summary:
                 return
+            if self.stories.unsummarized(story_id)[: len(old)] != old:
+                # 摘要期間這段對話被收回了，用剩下的重做
+                continue
             self.stories.update_summary(story_id, summary, old[-1][0])
             # 提要會被反覆重壓；同一段原文另存一則章節紀錄，之後依相關度取回
             self._file_chapter(s, msgs)

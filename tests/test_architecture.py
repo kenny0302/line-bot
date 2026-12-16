@@ -10,6 +10,7 @@ OWNED = {
     "update_summary": ("chronicle.py", "進度只在 Chronicler 的佇列上改寫：改呼叫 Chronicler 的公開方法"),
     "update_memorized": ("chronicle.py", "進度只在 Chronicler 的佇列上改寫：改呼叫 Chronicler 的公開方法"),
     "rewind_memorized": ("chronicle.py", "倒回進度用 Chronicler.reply_replaced"),
+    "delete_from": ("bot.py", "收回對話用 Bot.undo，它會一併通知 Chronicler 清掉長期記憶"),
     "unsummarized": ("chronicle.py", "要前情提要與近期訊息時用 StoryStore.active_with_recent，兩者才會是同一個時間點"),
     "unmemorized": ("chronicle.py", "長期記憶的抽取只在 Chronicler 裡做"),
 }

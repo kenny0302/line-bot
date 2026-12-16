@@ -188,7 +188,7 @@ def test_empty_reply_is_logged_with_finish_reason(caplog):
     caplog.clear()
     p._client, _ = fake_client([NS(choices=[choice(None, None)]), NS(choices=[choice(None, "length")])])
     with caplog.at_level("WARNING", logger="line_bot.llm.openai_compat"):
-        assert list(p.stream("sys", [Message("user", "hi")])) == []
+        assert "".join(p.stream("sys", [Message("user", "hi")])) == ""
     assert "finish_reason=length" in caplog.text
 
 
@@ -328,3 +328,10 @@ def test_other_403_not_retried():
 
     with pytest.raises(oa.PermissionDeniedError):
         Limiter(1).call(denied)
+
+
+def test_thinking_still_gives_the_reader_a_chance_to_stop():
+    """推理可能跑一分鐘；期間完全不產出的話，取消後要等它想完才放得掉並行名額。"""
+    from line_bot.llm.openai_compat import without_thinking
+
+    assert list(without_thinking(["", "<think>", "嗯", "</think>好"])) == ["", "", "", "好"]

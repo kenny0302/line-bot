@@ -99,7 +99,11 @@ class DiscordChannel:
             if text.lower().startswith("/avatar"):
                 await self.avatar(message.channel, text[len("/avatar"):].strip(), message.attachments, message.author)
                 return
-            await self.handle(message.channel, text, message.author)
+            await self.handle(message.channel, text, message.author, message)
+
+        @client.event
+        async def on_message_delete(message: discord.Message):
+            await self.session.said_deleted(message.channel, message)
 
         @tree.command(name="avatar", description="替目前故事的角色換頭像")
         @app_commands.rename(name="角色", image="圖片")
@@ -137,8 +141,8 @@ class DiscordChannel:
         except discord.HTTPException:
             log.exception("sync commands to %s failed", guild.name)
 
-    async def handle(self, channel, text: str, user: discord.abc.User) -> None:
-        await self.session.handle(channel, text, player(user))
+    async def handle(self, channel, text: str, user: discord.abc.User, said: discord.Message | None = None) -> None:
+        await self.session.handle(channel, text, player(user), said)
 
     # --- Platform：給 ChannelSession 用 ---
 
@@ -160,7 +164,7 @@ class DiscordChannel:
         return channel.typing()
 
     async def delete(self, channel, messages: list) -> None:
-        """收回 bot 與 webhook 自己發的訊息，不需要額外權限。"""
+        """收回訊息。bot 與 webhook 自己發的不需要額外權限；玩家的要有 Manage Messages，私訊裡則一律刪不掉。"""
         for message in messages:
             try:
                 await message.delete()

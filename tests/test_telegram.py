@@ -523,7 +523,7 @@ def test_retry_after_restart_still_regenerates(tmp_path):
     async def run():
         await ch.handle(PRIVATE, "/play s", KENNY)
         await chat_once(ch, api)
-        ch.session._last_reply.clear()  # 重啟後不記得舊訊息的 id
+        ch.session._shown.clear()  # 重啟後不記得舊訊息的 id
         return await chat_once(ch, api, "/retry")
 
     new = asyncio.run(run())
@@ -576,3 +576,21 @@ def test_send_failure_mid_stream_still_retracts_what_went_out(tmp_path):
     assert api.deleted == [{"chat_id": 42, "message_ids": [101]}]
     assert "回覆中斷了" in api.sent[-1]["text"] and len(api.sent) == 2
     assert ch.bot.stories.unsummarized(ch.bot.stories.active(PRIVATE.cid).id)[-1][1].text == "[久遠] 開場"
+
+
+def test_undo_deletes_the_players_message_and_the_reply(tmp_path):
+    ch, api = make(tmp_path)
+
+    async def run():
+        await ch.handle(PRIVATE, "/play s", KENNY)
+        api.calls.clear()
+        first = api.last_id + 1
+        said = message("早安")
+        said["message"]["message_id"] = 900
+        await ch.on_update(said)
+        await ch.on_update(message("/undo"))
+        return first
+
+    first = asyncio.run(run())
+    # 分開刪：沒有權限刪玩家的訊息時，bot 自己的仍要收回
+    assert [p["message_ids"] for p in api.deleted] == [[first, first + 1, first + 2], [900]]

@@ -36,7 +36,7 @@ class RecordingMemory(NullMemory):
     def __init__(self):
         self.added: list[list[str]] = []
 
-    def add(self, chat_id, story_id, facts):
+    def add(self, chat_id, story_id, facts, source):
         self.added.append(list(facts))
 
 
@@ -165,8 +165,8 @@ def test_replaced_turn_is_memorized_again(tmp_path):
 
 def test_retry_while_the_old_reply_is_being_memorized(tmp_path):
     class SlowMemory(RecordingMemory):
-        def add(self, chat_id, story_id, facts):
-            super().add(chat_id, story_id, facts)
+        def add(self, chat_id, story_id, facts, source):
+            super().add(chat_id, story_id, facts, source)
             if len(self.added) == 1:
                 b.respond("/retry", "c")  # 抽取還在進行時，玩家按了 /retry
 

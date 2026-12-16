@@ -67,6 +67,11 @@ class StoryStore:
         self._db.executescript(_SCHEMA)
         self._upgrade()
         self._lock = threading.Lock()
+        # 訊息 id 不重複使用：刪掉最後一輪後若沿用舊 id，背景整理的進度會以為新的那輪已經處理過
+        self._last_id = self._db.execute(
+            "SELECT MAX(COALESCE((SELECT MAX(id) FROM messages), 0), "
+            "COALESCE((SELECT MAX(MAX(summarized_upto, memorized_upto)) FROM stories), 0))"
+        ).fetchone()[0]
 
     def _upgrade(self) -> None:
         columns = {row[1] for row in self._db.execute("PRAGMA table_info(stories)")}
@@ -87,6 +92,15 @@ class StoryStore:
 
     _COLS = "id, chat_id, title, card, summary, summarized_upto, memorized_upto"
 
+    def _insert_message(self, story_id: int, role: str, text: str, now: float) -> int:
+        """在目前的交易裡寫入一則訊息，回傳 id；呼叫端要持有 _lock 並開好交易。"""
+        self._last_id += 1
+        self._db.execute(
+            "INSERT INTO messages (id, story_id, role, text, created_at) VALUES (?, ?, ?, ?, ?)",
+            (self._last_id, story_id, role, text, now),
+        )
+        return self._last_id
+
     def _insert_story(self, chat_id: str, title: str, card: Card) -> int:
         """在目前的交易裡建立故事、設為進行中、寫入開場白；呼叫端要持有 _lock 並開好交易。"""
         now = time.time()
@@ -96,10 +110,7 @@ class StoryStore:
         ).lastrowid
         self._db.execute("INSERT OR REPLACE INTO active_story (chat_id, story_id) VALUES (?, ?)", (chat_id, story_id))
         if card.opening_scene:
-            self._db.execute(
-                "INSERT INTO messages (story_id, role, text, created_at) VALUES (?, 'assistant', ?, ?)",
-                (story_id, card.opening_scene, now),
-            )
+            self._insert_message(story_id, "assistant", card.opening_scene, now)
         return story_id
 
     def start(self, chat_id: str, card: Card) -> Story:
@@ -151,14 +162,18 @@ class StoryStore:
             )
         return story
 
-    def record_turn(self, story_id: int, said: str, answer: str) -> None:
-        """存下一輪：玩家的話與回覆。"""
+    def record_turn(self, story_id: int, said: str, answer: str) -> int:
+        """存下一輪：玩家的話與回覆。回傳玩家那句的訊息 id。"""
         now = time.time()
         with self._lock, self._db:
-            self._db.executemany(
-                "INSERT INTO messages (story_id, role, text, created_at) VALUES (?, ?, ?, ?)",
-                [(story_id, "user", said, now), (story_id, "assistant", answer, now)],
-            )
+            user_id = self._insert_message(story_id, "user", said, now)
+            self._insert_message(story_id, "assistant", answer, now)
+        return user_id
+
+    def delete_from(self, story_id: int, message_id: int) -> None:
+        """刪除 message_id 起的對話。"""
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM messages WHERE story_id = ? AND id >= ?", (story_id, message_id))
 
     def count_messages(self, story_id: int) -> int:
         with self._lock:

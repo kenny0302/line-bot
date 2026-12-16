@@ -5,11 +5,14 @@
 
 import asyncio
 import logging
+from collections import deque
 from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from .bot import Bot, Kind, Player
+from .bot import Bot, Kind, Player, Reply
 from .story import Beat
+from .turn import Turn
 
 log = logging.getLogger(__name__)
 
@@ -35,12 +38,27 @@ class Platform[Place](Protocol):
     def typing(self, place: Place) -> AbstractAsyncContextManager: ...
 
 
+# 記住最近幾輪在畫面上的訊息
+SHOWN_TURNS = 200
+
+
+@dataclass(eq=False)
+class _Shown:
+    """一輪在畫面上的訊息。said 是玩家那句，平台沒有給就是 None。"""
+
+    turn: Turn
+    said: Any | None
+    reply: list[Any] = field(default_factory=list)
+    withdrawn: bool = False
+
+
 class ChannelSession[Place]:
     def __init__(self, bot: Bot, platform: Platform[Place]):
         self.bot = bot
         self.platform = platform
-        # （故事空間、故事 id）→ 最近一段劇情回覆的訊息；/retry 成功時收回。只存在記憶體，重啟後就不收回舊訊息
-        self._last_reply: dict[tuple[str, int], list[Any]] = {}
+        # 最近各輪的訊息，/retry 與 /undo 用來收回。只存在記憶體，重啟後就不收回舊訊息。
+        # 同一輪 /retry 過會有好幾筆，turn.id 相同
+        self._shown: deque[_Shown] = deque(maxlen=SHOWN_TURNS)
 
     async def admit(self, place: Place, player: Player) -> bool:
         """所有入口都先過這裡。不在名單內時私訊回覆對方的 ID，方便本人加進名單；群組裡不出聲。"""
@@ -54,38 +72,98 @@ class ChannelSession[Place]:
                 log.warning("%s refuse failed", self.platform.name, exc_info=True)
         return False
 
-    async def handle(self, place: Place, text: str, player: Player) -> None:
+    async def handle(self, place: Place, text: str, player: Player, said: Any | None = None) -> None:
+        """處理玩家的一則訊息。said 是那則訊息的參照，收回這一輪時會交給 Platform.delete。"""
         if not await self.admit(place, player):
             return
         cid = self.platform.chat_id(place)
         loop = asyncio.get_running_loop()
-        # 這一輪已經送出的訊息
-        sent: list[Any] = []
+        shown = _Shown(Turn(), said)
+        self._shown.append(shown)
 
         def emit(beats: list[Beat]) -> None:
             # 在工作執行緒裡呼叫：排進 event loop 並等它送完，維持段落順序
-            asyncio.run_coroutine_threadsafe(self.platform.send(place, beats, sent), loop).result()
+            asyncio.run_coroutine_threadsafe(self.platform.send(place, beats, shown.reply), loop).result()
 
         try:
             async with self.platform.typing(place):
-                reply = await loop.run_in_executor(None, lambda: self.bot.respond(text, cid, emit=emit, player=player))
-            if reply.kind is Kind.FAILED:
-                # 這輪沒有記錄：串流中已送出的半截段落也收回，畫面才和故事一致
-                await self.platform.delete(place, sent)
-                await self.platform.send(place, reply.beats)
-                return
-            if reply.kind is Kind.NOTICE:
-                await self.platform.send(place, reply.beats)
-                return
-            key = (cid, reply.story_id)
-            replaced = self._last_reply.get(key, []) if reply.kind is Kind.RETRY else []
-            # 這輪已經存檔：後面送到一半失敗，畫面上的也算這一輪的，下次 /retry 要一起收回
-            try:
-                await self.platform.send(place, reply.beats, sent)
-            finally:
-                self._last_reply[key] = [*replaced, *sent]
-            # 新回覆完整送出後才收回被取代的那段
-            await self.platform.delete(place, replaced)
-            self._last_reply[key] = sent
+                reply = await loop.run_in_executor(
+                    None, lambda: self.bot.respond(text, cid, emit=emit, player=player, turn=shown.turn)
+                )
+            match reply.kind:
+                case Kind.CANCELLED:
+                    await self._withdraw(place, shown)
+                case Kind.FAILED:
+                    # 這輪沒有記錄：串流中已送出的半截段落也收回，畫面才和故事一致
+                    half, shown.reply = shown.reply, []
+                    if not reply.turn:
+                        self._drop(shown)
+                    await self.platform.delete(place, half)
+                    await self.platform.send(place, reply.beats, shown.reply)
+                case Kind.NOTICE:
+                    self._drop(shown)
+                    await self.platform.send(place, reply.beats)
+                case Kind.UNDONE:
+                    self._drop(shown)
+                    await self._withdraw_turn(place, reply.turn)
+                    await self.platform.send(place, reply.beats)
+                case Kind.STORY | Kind.RETRY:
+                    await self._finish(place, shown, reply)
         except Exception:
             log.exception("%s handle failed", self.platform.name)
+
+    async def said_deleted(self, place: Place, said: Any) -> None:
+        """玩家在平台上刪掉自己的訊息：它是最近的一輪就一併收回，不是就不動。"""
+        shown = next((s for s in self._shown if s.said is not None and s.said == said), None)
+        if not shown:
+            return
+        shown.said = None
+        cid = self.platform.chat_id(place)
+        try:
+            reply = await asyncio.get_running_loop().run_in_executor(None, self.bot.undo, cid, shown.turn)
+            if reply.kind is Kind.UNDONE:
+                await self._withdraw_turn(place, reply.turn)
+        except Exception:
+            log.exception("%s undo failed", self.platform.name)
+
+    async def _finish(self, place: Place, shown: _Shown, reply: Reply) -> None:
+        """這輪已經存檔：送出剩下的段落。送到一半失敗時，畫面上的也算這一輪的，下次 /retry、/undo 會一起收回。"""
+        replaced = [s for s in self._same_turn(shown.turn) if s is not shown] if reply.kind is Kind.RETRY else []
+        if reply.kind is Kind.RETRY:
+            # 這則訊息是「/retry」，不是玩家在故事裡說的話
+            shown.said = None
+        try:
+            await self.platform.send(place, reply.beats, shown.reply)
+        finally:
+            # 還在送的時候就被收回了：之後才送出的也要收回
+            if shown.withdrawn:
+                await self._withdraw(place, shown)
+        if shown.withdrawn:
+            return
+        # 新回覆完整送出後才收回被取代的那段
+        for old in replaced:
+            refs, old.reply = old.reply, []
+            await self.platform.delete(place, refs)
+
+    def _same_turn(self, turn: Turn) -> list[_Shown]:
+        return [s for s in self._shown if s.turn is turn or (turn.id is not None and s.turn.id == turn.id)]
+
+    def _drop(self, shown: _Shown) -> None:
+        if shown in self._shown:
+            self._shown.remove(shown)
+
+    async def _withdraw_turn(self, place: Place, turn: Turn) -> None:
+        for shown in self._same_turn(turn):
+            await self._withdraw(place, shown)
+
+    async def _withdraw(self, place: Place, shown: _Shown) -> None:
+        self._drop(shown)
+        shown.withdrawn = True
+        refs = shown.reply[:]
+        shown.reply.clear()
+        said, shown.said = shown.said, None
+        if refs:
+            await self.platform.delete(place, refs)
+        if said is not None:
+            # 分開刪：沒有權限刪玩家的訊息時，bot 自己的仍要收回
+            await self.platform.delete(place, [said])

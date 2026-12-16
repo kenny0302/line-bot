@@ -16,6 +16,7 @@ Discord / Telegram 沈浸式小說 bot。AI 擔任導演與旁白、同時扮演
 | `/continue` | 玩家暫不行動，讓 NPC 之間互動推進劇情 |
 | `/restart` | 目前的故事用同一份設定從頭開始，並刪除舊的對話、前情提要與長期記憶。會先顯示確認說明，輸入 `/restart 確定` 才執行。想保留舊進度就改用 `/play`／`/new` 另開一個 |
 | `/retry` | 對上一段回覆不滿意時重新生成：玩家那句不變，新回覆成功才取代舊的。新回覆送完後會收回舊的那幾則訊息（bot 沒重啟過；Telegram 限 48 小時內），中斷時則收回送到一半的新段落、保留舊的 |
+| `/undo` | 收回你剛才那句話和它的回覆，故事回到那句話之前；可以連續往回收，直到開場白或已經整理進前情提要的對話。還在生成時直接中斷，不記錄。在 Discord 直接刪除自己最後那則訊息，效果相同（Telegram 不會通知 bot，只能用指令）。bot 的訊息一定收回（bot 沒重啟過；Telegram 限 48 小時內）；你的那則訊息，Discord 要有 Manage Messages 權限、私訊裡只能自己刪，Telegram 群組要 bot 是管理員 |
 | `/recap` | 前情提要 |
 | `/memory` | 這個故事記住的事 |
 | `/stories`、`/switch 編號` | 列出 / 切換故事 |
@@ -33,7 +34,7 @@ Discord / Telegram 沈浸式小說 bot。AI 擔任導演與旁白、同時扮演
 - 斜線指令以伺服器為單位同步，bot 加入伺服器後立即可用。
 - Developer Portal 需開啟 **Message Content Intent**（沒開時每 60 秒重試，開了自動連上）。
 - 限制使用者：預設任何能私訊 bot、或把 bot 邀進自己伺服器的人都能用（花的是你的 LLM 額度）。設 `DISCORD_ALLOWED_USERS`（使用者 ID：在設定開啟開發者模式，再對使用者按右鍵複製）或 `DISCORD_ALLOWED_GUILDS`（伺服器 ID），逗號分隔，之後只有名單內的使用者、或名單內伺服器裡的人能用；私訊只看使用者名單。名單外的人私訊會收到拒絕訊息與自己的 ID，在伺服器裡則不回應。兩個都留空表示不限制。另外建議在 Developer Portal → Bot 關閉 **Public Bot**，別人就無法邀請這個 bot。
-- 邀請權限：View Channels、Send Messages、Send Messages in Threads、Embed Links、Read Message History、Manage Webhooks（`permissions=275414862848`，scope `bot applications.commands`）。
+- 邀請權限：View Channels、Send Messages、Send Messages in Threads、Embed Links、Read Message History、Manage Webhooks、Manage Messages（`/undo` 收回玩家的訊息用）（`permissions=275414871040`，scope `bot applications.commands`）。
 
 ## Telegram
 

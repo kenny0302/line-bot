@@ -99,7 +99,8 @@ def reasoning_fallback(create: Callable) -> Callable:
 
 
 def without_thinking(pieces: Iterable[str]) -> Iterator[str]:
-    """去掉開頭的 <think>…</think>；思考還沒結束就被截斷時沒有正文。"""
+    """去掉開頭的 <think>…</think>；思考還沒結束就被截斷時沒有正文。
+    思考期間每一段都給空字串，讓讀的人有機會在途中停下來。"""
     tag, buf, body = "<think>", "", False
     for piece in pieces:
         if body:
@@ -112,6 +113,8 @@ def without_thinking(pieces: Iterable[str]) -> Iterator[str]:
         elif "</think>" in buf:
             body = True
             yield buf.split("</think>", 1)[1]
+        else:
+            yield ""
     if not body and not buf.lstrip().startswith(tag):
         yield buf
 
@@ -172,8 +175,7 @@ class OpenAICompat:
         wrote = False
         for text in without_thinking(pieces()):
             wrote = wrote or bool(text.strip())
-            if text:
-                yield text
+            yield text
         if not wrote:
             self._warn_empty(finish)
 

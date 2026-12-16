@@ -4,7 +4,8 @@ import hashlib
 import logging
 import threading
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import Enum
 from itertools import zip_longest
@@ -19,6 +20,7 @@ from .llm import Message, Provider, Refused
 from .memory import LongTermMemory
 from .store import StoryStore
 from .story import Beat
+from .turn import Cancelled, Turn
 from .window import ContextWindow
 from .zh import to_traditional, traditional_stream
 
@@ -27,6 +29,7 @@ log = logging.getLogger(__name__)
 NO_STORY = "還沒有進行中的故事。用 /list 挑選劇本，或用「/new 構想」讓 AI 創作，例如：\n/new 我是迷路的旅人，森林裡住著傲嬌魔女和她的使魔黑貓"
 
 NO_RETRY = "沒有可以重新生成的回覆：要先有一輪對話（開場白不能重新生成）"
+NO_UNDO = "沒有可以收回的對話：開場白、以及已經整理進前情提要的對話不能收回"
 # /restart 會刪資料，要明確輸入其中一個字才執行
 RESTART_WORDS = ("確定", "confirm", "yes")
 
@@ -61,14 +64,16 @@ class Kind(Enum):
     RETRY = "retry"  # /retry 的新回覆，取代上一段劇情回覆
     NOTICE = "notice"  # 指令回覆或開場白，不會被 /retry 取代
     FAILED = "failed"  # 這輪沒有完成（中斷、拒絕、錯誤），故事沒有改變；串流中已送出的段落不算數
+    CANCELLED = "cancelled"  # 這輪在完成前被玩家收回，故事沒有改變；玩家那句和已送出的段落都收回
+    UNDONE = "undone"  # 收回了 turn 那一輪：玩家那句和它的回覆都收回
 
 
 @dataclass(frozen=True)
 class Reply:
     beats: list[Beat]
     kind: Kind = Kind.NOTICE
-    # story、retry 時是那段回覆所屬的故事；平台以它區分同一個聊天空間裡不同故事的回覆
-    story_id: int | None = None
+    # story、retry、undone 是哪一輪；failed 時有值表示之後可以用 /undo 收回玩家那句
+    turn: Turn | None = None
 
 
 def notice(text: str) -> Reply:
@@ -77,12 +82,13 @@ def notice(text: str) -> Reply:
 
 @dataclass(frozen=True)
 class Request:
-    """一則指令：發生在哪個故事空間、指令後面的參數、誰說的、串流用的 emit。"""
+    """一則指令：發生在哪個故事空間、指令後面的參數、誰說的、串流用的 emit、取消用的 turn。"""
 
     chat_id: str
     arg: str
     player: "Player | None" = None
     emit: Callable[[list[Beat]], None] | None = None
+    turn: Turn | None = None
 
     @property
     def platform(self) -> str:
@@ -111,6 +117,13 @@ def memory_queries(text: str, recent: list[Message]) -> list[str]:
     """
     last = next((m.text for m in reversed(recent) if m.role == "assistant"), "")
     return [q for q in ("" if text == CONTINUE else text, last[-QUERY_CONTEXT:]) if q.strip()]
+
+
+def last_turn(rows: list[tuple[int, Message]]) -> tuple[tuple[int, Message], tuple[int, Message]] | None:
+    """最後一輪（玩家那句、回覆）；只有開場白時是 None。"""
+    if len(rows) < 2 or rows[-1][1].role != "assistant" or rows[-2][1].role != "user":
+        return None
+    return rows[-2], rows[-1]
 
 
 def merge_ranked(results: list[list[str]], limit: int) -> list[str]:
@@ -145,6 +158,9 @@ class Bot:
         self.avatar_dir = avatar_dir
         self.window = window
         self._locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
+        # 每個聊天空間等待中與生成中的各輪（舊到新），以及最近一句沒有得到回覆的話
+        self._open: defaultdict[str, list[Turn]] = defaultdict(list)
+        self._failed: dict[str, Turn] = {}
 
     def respond(
         self,
@@ -152,13 +168,14 @@ class Bot:
         chat_id: str,
         emit: Callable[[list[Beat]], None] | None = None,
         player: Player | None = None,
+        turn: Turn | None = None,
     ) -> Reply:
-        """回傳尚未送出的段落；有 emit 時串流生成，每段寫好就先透過 emit 送出。"""
+        """回傳尚未送出的段落；有 emit 時串流生成，每段寫好就先透過 emit 送出。給了 turn 就能在途中取消。"""
         head, _, arg = text.partition(" ")
         cmd = ALIASES.get(head.lower())
         if cmd is None:
-            return self.chat(text, chat_id, emit, self.player_name(chat_id, player))
-        req = Request(chat_id, arg.strip(), player, emit)
+            return self.chat(text, chat_id, emit, self.player_name(chat_id, player), turn)
+        req = Request(chat_id, arg.strip(), player, emit, turn)
         if cmd.handler is None or (cmd.platforms and req.platform not in cmd.platforms):
             where = "、".join(PLATFORM_NAMES.get(p, p) for p in sorted(cmd.platforms or ()))
             return notice(f"這個指令只在 {where} 有效")
@@ -269,7 +286,7 @@ class Bot:
         return f"新角色加入：{npc['name']}\n{npc.get('appearance', '')}\n\n他會在合適的時機登場。"
 
     def _generate(
-        self, system: str, history: list[Message], card: Card, keep: list[str], emit
+        self, system: str, history: list[Message], card: Card, keep: list[str], emit, turn: Turn
     ) -> tuple[str, list[Beat]]:
         """回傳（完整回覆、尚未送出的段落）。keep 是簡轉繁時不能改的名字。"""
         names = card.names()
@@ -279,7 +296,7 @@ class Bot:
         for attempt in range(STREAM_ATTEMPTS):
             answer, sent = "", 0
             try:
-                for piece in traditional_stream(self.llm.stream(system, history), keep):
+                for piece in traditional_stream(turn.read(self.llm.stream(system, history)), keep):
                     answer += piece
                     # parse_script 會合併同角色的連續段落，所以除了最後一段，其餘都已定稿
                     done = st.parse_script(answer, names)[:-1]
@@ -291,7 +308,7 @@ class Bot:
                             log.exception("emit failed after %d beats", sent)
                             raise _Interrupted() from None
                         sent = len(done)
-            except (Refused, _Interrupted):
+            except (Refused, Cancelled, _Interrupted):
                 raise
             except Exception:
                 if sent:
@@ -323,35 +340,55 @@ class Bot:
         self.stories.set_player_name(chat_id, player.id, name)
         return f"好的，在這個頻道的故事裡，大家會叫你「{name}」"
 
+    @contextmanager
+    def _taking(self, chat_id: str, turn: Turn) -> Iterator[None]:
+        """登記這一輪並等前面的做完；等待中、生成中都可以被 undo 取消。"""
+        self._open[chat_id].append(turn)
+        try:
+            with self._locks[chat_id]:
+                yield
+        finally:
+            self._open[chat_id].remove(turn)
+
     def chat(
         self,
         text: str,
         chat_id: str,
         emit: Callable[[list[Beat]], None] | None = None,
         speaker: str | None = None,
+        turn: Turn | None = None,
     ) -> Reply:
+        turn = turn or Turn()
         # 玩家訊息加上署名，NPC 才知道是誰在說話（多人同頻道也分得出來）；存檔也用署名版，歷史前綴保持穩定
         said = f"{speaker}：{text}" if speaker and text != CONTINUE else text
-        with self._locks[chat_id]:
+        with self._taking(chat_id, turn):
             s, rows = self.stories.active_with_recent(chat_id)
             if not s:
                 return Reply([sys(NO_STORY)])
             recent = [m for _, m in rows]
-            answer, beats = self._produce(s, said, text, recent, emit)
+            answer, beats = self._produce(s, said, text, recent, emit, turn)
+            if not turn.settle():
+                return Reply([], Kind.CANCELLED)
             if answer is None:
-                return Reply(beats, Kind.FAILED)
-            self.stories.record_turn(s.id, said, answer)
+                self._failed[chat_id] = turn
+                return Reply(beats, Kind.FAILED, turn)
+            turn.id = self.stories.record_turn(s.id, said, answer)
+            self._failed.pop(chat_id, None)
 
         # 記憶抽取與摘要都要再呼叫 LLM，放背景執行不拖慢回覆
         self.chronicler.turn_finished(chat_id, s.id)
-        return Reply(beats, Kind.STORY, s.id)
+        return Reply(beats, Kind.STORY, turn)
 
-    def _produce(self, s, said: str, query: str, recent: list[Message], emit) -> tuple[str | None, list[Beat]]:
+    def _produce(
+        self, s, said: str, query: str, recent: list[Message], emit, turn: Turn
+    ) -> tuple[str | None, list[Beat]]:
         """對玩家的 said 生成回覆。成功回傳（完整回覆、尚未送出的段落）；失敗回傳（None、要給玩家看的說明）。"""
         memories, chapters = self._recall(s, memory_queries(query, recent))
         system, history = self.window.prompt(s, recent, said, memories, chapters)
         try:
-            answer, beats = self._generate(system, history, s.card, st.proper_names(s.card, [*recent, Message("user", said)]), emit)
+            answer, beats = self._generate(system, history, s.card, st.proper_names(s.card, [*recent, Message("user", said)]), emit, turn)
+        except Cancelled:
+            return None, []
         except _Interrupted:
             return None, [sys("（回覆中斷了，這段不會記錄，請再傳一次）")]
         except Refused:
@@ -363,23 +400,60 @@ class Bot:
             return None, [sys("（AI 沒有產生回覆）")]
         return answer, beats
 
-    def regenerate(self, chat_id: str, emit: Callable[[list[Beat]], None] | None = None) -> Reply:
+    def regenerate(
+        self, chat_id: str, emit: Callable[[list[Beat]], None] | None = None, turn: Turn | None = None
+    ) -> Reply:
         """重新生成最後一段回覆：玩家那句不變；新回覆成功才取代舊的，失敗時故事裡的舊回覆原樣保留。"""
-        with self._locks[chat_id]:
+        turn = turn or Turn()
+        with self._taking(chat_id, turn):
             s, rows = self.stories.active_with_recent(chat_id)
             if not s:
                 return Reply([sys(NO_STORY)])
-            if len(rows) < 2 or rows[-1][1].role != "assistant" or rows[-2][1].role != "user":
+            if not (last := last_turn(rows)):
                 return Reply([sys(NO_RETRY)])
-            (user_id, user_msg), (reply_id, _) = rows[-2], rows[-1]
+            (user_id, user_msg), (reply_id, _) = last
+            turn.id = user_id
             recent = [m for _, m in rows[:-2]]
-            answer, beats = self._produce(s, user_msg.text, user_msg.text, recent, emit)
+            answer, beats = self._produce(s, user_msg.text, user_msg.text, recent, emit, turn)
+            if not turn.settle():
+                return Reply([], Kind.CANCELLED)
             if answer is None:
                 return Reply([*beats, sys("（原本那段回覆保留著，可以再 /retry 一次）")], Kind.FAILED)
             self.stories.replace_reply(reply_id, answer)
+            self._failed.pop(chat_id, None)
         # 舊回覆可能已經整理進長期記憶：這一輪用新內容再整理一次
         self.chronicler.reply_replaced(chat_id, s.id, user_id)
-        return Reply(beats, Kind.RETRY, s.id)
+        return Reply(beats, Kind.RETRY, turn)
+
+    def undo(self, chat_id: str, turn: Turn | None = None) -> Reply:
+        """收回最近的一輪：還沒有結果就中斷，已經存檔就從故事刪除。指定 turn 時只收回那一輪，它不是最近的就不動。"""
+        waiting = [t for t in reversed(self._open[chat_id][:]) if not t.cancelled]
+        if turn is None:
+            if waiting and waiting[0].cancel():
+                return notice("（已中斷）")
+        elif turn.cancel():
+            return notice("（已中斷）")
+        elif turn.id is not None:
+            # 這一輪正在重新生成：整輪都要收回，不用等它寫完
+            for t in waiting:
+                if t.id == turn.id:
+                    t.cancel()
+        with self._locks[chat_id]:
+            failed = self._failed.get(chat_id)
+            if failed and turn in (None, failed):
+                # 最近一句沒有得到回覆，故事裡沒有它；不能往前收回到上一輪
+                del self._failed[chat_id]
+                return Reply([sys("（已收回，那句話本來就沒有記進故事）")], Kind.UNDONE, failed)
+            s, rows = self.stories.active_with_recent(chat_id)
+            if not s:
+                return notice(NO_STORY)
+            last = last_turn(rows)
+            if not last or (turn and turn.id != last[0][0]):
+                return notice(NO_UNDO)
+            user_id = last[0][0]
+            self.stories.delete_from(s.id, user_id)
+            self.chronicler.turn_undone(chat_id, s.id, user_id)
+        return Reply([sys("（已收回上一輪，故事回到那句話之前）")], Kind.UNDONE, Turn(user_id))
 
     def _recall(self, s, queries: list[str]) -> tuple[list[str], list[str]]:
         """回傳（相關記憶、相關章節紀錄）；搜尋失敗就當作沒有，不擋對話。"""
@@ -456,17 +530,23 @@ COMMANDS: dict[str, Command] = {
         Command("cast", lambda b, r: notice(b._cast(r.chat_id)), "角色陣容", "查看角色陣容", aliases=("/character",)),
         Command(
             "continue",
-            lambda b, r: b.chat(CONTINUE, r.chat_id, r.emit),
+            lambda b, r: b.chat(CONTINUE, r.chat_id, r.emit, turn=r.turn),
             "你暫不行動，讓角色們推進劇情",
             "你暫不行動，讓角色們自己推進劇情",
             aliases=("/next",),
         ),
         Command(
             "retry",
-            lambda b, r: b.regenerate(r.chat_id, r.emit),
+            lambda b, r: b.regenerate(r.chat_id, r.emit, r.turn),
             "對上一段回覆不滿意，重新生成",
             "對上一段回覆不滿意，重新生成（你說的那句不變）",
             aliases=("/regen", "/reroll"),
+        ),
+        Command(
+            "undo",
+            lambda b, r: b.undo(r.chat_id),
+            "收回你剛才那句話和它的回覆；還在生成就中斷",
+            "收回你剛才那句話和它的回覆，可以連續往回收；還在生成就直接中斷",
         ),
         # 選單裡沒有參數：點下去只會看到確認說明，要再輸入「/restart 確定」才會刪
         Command(

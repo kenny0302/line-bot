@@ -23,7 +23,7 @@ class Facts(NullMemory):
     def __init__(self):
         self.stored: list[str] = []
 
-    def add(self, chat_id, story_id, facts):
+    def add(self, chat_id, story_id, facts, source):
         self.stored.extend(facts)
 
     def search(self, chat_id, story_id, query, limit=8):
@@ -119,10 +119,10 @@ def test_facts_are_not_lost_when_storing_them_fails(start):
     class Full(Facts):
         fail = True
 
-        def add(self, chat_id, story_id, facts):
+        def add(self, chat_id, story_id, facts, source):
             if self.fail:
                 raise OSError("disk full")
-            super().add(chat_id, story_id, facts)
+            super().add(chat_id, story_id, facts, source)
 
     memory = Full()
     b = start(EchoFacts(), memory)

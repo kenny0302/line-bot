@@ -219,7 +219,7 @@ class TelegramChannel:
         private = chat.get("type") == "private"
         # 群組的回覆串也帶 message_thread_id，要有 is_topic_message 才是 topic；私訊沒有回覆串
         topic = msg.get("message_thread_id") if private or msg.get("is_topic_message") else None
-        await self.handle(Target(chat["id"], topic, private), text, user)
+        await self.handle(Target(chat["id"], topic, private), text, user, msg.get("message_id"))
 
     def _own_command(self, text: str) -> str | None:
         """群組裡指令會寫成 /play@botname：去掉自己的名字；指給別的 bot 的回傳 None。"""
@@ -231,8 +231,8 @@ class TelegramChannel:
             return None
         return f"{cmd}{sep}{rest}"
 
-    async def handle(self, target: Target, text: str, user: dict) -> None:
-        await self.session.handle(target, text, Player(str(user["id"]), display_name(user)))
+    async def handle(self, target: Target, text: str, user: dict, said: int | None = None) -> None:
+        await self.session.handle(target, text, Player(str(user["id"]), display_name(user)), said)
 
     # --- Platform：給 ChannelSession 用 ---
 
@@ -273,7 +273,7 @@ class TelegramChannel:
                     sent.append(message_id)
 
     async def delete(self, target: Target, ids: list[int]) -> None:
-        """收回訊息。Telegram 只允許刪 48 小時內的訊息；刪不掉不影響後續。"""
+        """收回訊息。Telegram 只允許刪 48 小時內的訊息，群組裡玩家的訊息還要 bot 是管理員；刪不掉不影響後續。"""
         for i in range(0, len(ids), DELETE_BATCH):
             try:
                 await self.api.call("deleteMessages", chat_id=target.chat, message_ids=ids[i : i + DELETE_BATCH])

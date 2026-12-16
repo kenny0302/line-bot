@@ -81,9 +81,9 @@ def test_text_is_embedded_in_simplified_but_returned_as_written(open_memory):
 
 def test_same_fact_is_stored_once_per_story(open_memory):
     memory = open_memory()
-    memory.add("c", 1, [FILLER[0], KEY])
-    memory.add("c", 1, [KEY, FILLER[1], FILLER[1]])
-    memory.add("c", 2, [KEY])
+    memory.add("c", 1, [FILLER[0], KEY], (1, 2))
+    memory.add("c", 1, [KEY, FILLER[1], FILLER[1]], (1, 2))
+    memory.add("c", 2, [KEY], (1, 2))
     assert sorted(memory.list("c", 1)) == sorted([FILLER[0], KEY, FILLER[1]])
     assert memory.list("c", 2) == [KEY]
     # 事實和章節紀錄分開放
@@ -92,14 +92,14 @@ def test_same_fact_is_stored_once_per_story(open_memory):
 
 def test_names_in_stored_facts_come_back_unchanged(open_memory):
     memory, fact = open_memory(), "阿岳把信交給余安。"
-    memory.add("c", 1, [fact])
+    memory.add("c", 1, [fact], (1, 2))
     assert memory.list("c", 1) == memory.search("c", 1, "阿岳") == [fact]
 
 
 def test_storing_facts_never_calls_mem0s_own_llm(open_memory, monkeypatch):
     memory = open_memory()
     monkeypatch.setattr(memory._mem.llm, "generate_response", lambda *a, **k: pytest.fail("不該經過 mem0 的 LLM"))
-    memory.add("c", 1, [KEY])
+    memory.add("c", 1, [KEY], (1, 2))
     memory.add_chapter("c", 1, KEY)
 
 
@@ -207,3 +207,16 @@ def test_index_name_changes_with_the_way_text_is_indexed():
 def test_image_bundles_the_model_in_use():
     dockerfile = (Path(__file__).parent.parent / "Dockerfile").read_text()
     assert f"ARG EMBED_MODEL={zh_index.EMBED_MODEL}\n" in dockerfile
+
+
+def test_retract_removes_only_facts_learned_from_the_undone_part(open_memory):
+    memory = open_memory()
+    memory.add("c", 1, [FILLER[0]], (1, 6))
+    memory.add("c", 1, [KEY, FILLER[0]], (7, 10))
+    memory.add("c", 2, [FILLER[1]], (11, 12))
+    memory.add_chapter("c", 1, FILLER[2])
+    assert memory.retract("c", 1, 9) == 7
+    # 較早就知道的事實留著，其他故事與章節紀錄不受影響
+    assert memory.list("c", 1) == [FILLER[0]] and memory.list("c", 2) == [FILLER[1]]
+    assert memory.search_chapters("c", 1, "鑰匙") == [FILLER[2]]
+    assert memory.retract("c", 1, 9) is None

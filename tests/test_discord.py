@@ -359,3 +359,21 @@ def test_send_failure_mid_stream_retracts_what_went_out(tmp_path):
     # 已送出的那則收回；不重跑一次 LLM 再送一遍
     assert [e[3] for e in ch.log.deleted] == ["長" * MAX_TEXT]
     assert ch.log[: len(before)] == before and len(ch.log) == len(before) + 1 and "回覆中斷了" in ch.log[-1][3]
+
+
+def test_deleting_your_own_message_takes_back_the_reply(tmp_path):
+    from types import SimpleNamespace
+
+    dc, ch = make(tmp_path)
+    said = SimpleNamespace(author=SimpleNamespace(bot=False, id=7, display_name="kenny"), webhook_id=None, content="早安", attachments=[], channel=ch)
+
+    async def run():
+        await dc.handle(ch, "/play s", FakeUser())
+        before = list(ch.log)
+        await dc.client.on_message(said)
+        assert len(ch.log) > len(before)
+        await dc.client.on_message_delete(said)
+        return before
+
+    before = asyncio.run(run())
+    assert ch.log == before

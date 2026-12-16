@@ -71,7 +71,7 @@ class FakeMemory(NullMemory):
         self.limits.append(limit)
         return self.store.get((chat_id, story_id), [])[:limit]
 
-    def add(self, chat_id, story_id, facts):
+    def add(self, chat_id, story_id, facts, source):
         if self.fail_adds:
             self.fail_adds -= 1
             raise RuntimeError("llm busy")
