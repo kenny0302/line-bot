@@ -36,7 +36,6 @@ class Settings:
     history_turns: int
     memory_enabled: bool
     memory_llm_model: str | None
-    memory_embed_model: str
     data_dir: Path
     content_dir: Path = Path("content")
     public_url: str = ""
@@ -79,9 +78,6 @@ class Settings:
             history_turns=turns,
             memory_enabled=os.getenv("MEMORY_ENABLED", "true").lower() not in ("0", "false", "no"),
             memory_llm_model=os.getenv("MEMORY_LLM_MODEL") or None,
-            memory_embed_model=os.getenv(
-                "MEMORY_EMBED_MODEL", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-            ),
             data_dir=Path(os.getenv("DATA_DIR", "data")),
             content_dir=Path(os.getenv("CONTENT_DIR", "content")),
             public_url=os.getenv("PUBLIC_URL", "") or (f"https://{d}" if (d := os.getenv("DOMAIN")) else ""),

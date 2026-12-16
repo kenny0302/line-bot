@@ -22,8 +22,9 @@ COPY src ./src
 RUN uv sync --frozen --no-dev
 COPY content ./content
 
-# embedding 模型（dense + mem0 混合搜尋用的 bm25）打包進 image，VM 啟動不必再下載
-ARG EMBED_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
+# embedding 模型（dense + mem0 混合搜尋用的 bm25）打包進 image，VM 啟動不必再下載；
+# 要和 memory/zh_index.py 的 EMBED_MODEL 相同
+ARG EMBED_MODEL=BAAI/bge-small-zh-v1.5
 RUN .venv/bin/python -c "from fastembed import TextEmbedding, SparseTextEmbedding; TextEmbedding('${EMBED_MODEL}'); SparseTextEmbedding('Qdrant/bm25')" \
     && chmod -R a+rX /opt/models
 

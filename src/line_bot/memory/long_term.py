@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Protocol
 
 from ..llm import Message
+from . import zh_index
 
 log = logging.getLogger(__name__)
 
@@ -63,7 +64,6 @@ class Mem0Memory:
         self,
         data_dir: Path,
         llm_config: dict,
-        embed_model: str,
         instructions: str,
         no_thinking: bool = False,
         limiter=None,
@@ -75,16 +75,16 @@ class Mem0Memory:
         from fastembed import TextEmbedding
         from mem0 import Memory
 
-        dims = next(m.dim for m in TextEmbedding._list_supported_models() if m.model == embed_model)
+        dims = next(m.dim for m in TextEmbedding._list_supported_models() if m.model == zh_index.EMBED_MODEL)
         data_dir.mkdir(parents=True, exist_ok=True)
         self._mem = Memory.from_config(
             {
                 "llm": llm_config,
-                "embedder": {"provider": "fastembed", "config": {"model": embed_model, "embedding_dims": dims}},
+                "embedder": {"provider": "fastembed", "config": {"model": zh_index.EMBED_MODEL, "embedding_dims": dims}},
                 "vector_store": {
                     "provider": "qdrant",
                     "config": {
-                        "collection_name": "line_bot",
+                        "collection_name": zh_index.COLLECTION,
                         "path": str(data_dir / "qdrant"),
                         "embedding_model_dims": dims,
                         "on_disk": True,
@@ -94,6 +94,8 @@ class Mem0Memory:
                 "custom_instructions": instructions,
             }
         )
+        zh_index.install(self._mem)
+        zh_index.migrate(self._mem)
         client = getattr(self._mem.llm, "client", None)
         if client is not None and (no_thinking or limiter):
             # 同主對話：關掉 SDK 自動重試，避免逾時重送造成重複的並行請求

@@ -74,10 +74,11 @@ messages: 尚未摘要的近期原文 ... + [相關章節紀錄 + 相關記憶 +
 | 近期原文 | 最近 `CHAT_HISTORY_TURNS`～2 倍輪；`LLM_MAX_CONTEXT` 有限時依字數裁剪 | 由對話表讀出 |
 | 前情提要 | 原文超過門檻時，背景把較舊部分壓縮進摘要 | SQLite |
 | 章節紀錄 | 舊原文併入前情提要時，同一段另寫一則 400 字以內的紀錄，原文直接存、不再重壓；回覆前取最相關 2 則 | qdrant（`run_id=故事:chapter`） |
-| 劇情記憶 | mem0 抽取事件、關係、承諾、伏筆、新人物地點；回覆前語意搜尋最相關 12 筆 | qdrant `data/qdrant`（fastembed 本機 embedding） |
+| 劇情記憶 | mem0 抽取事件、關係、承諾、伏筆、新人物地點；回覆前以語意＋關鍵字搜尋最相關 12 筆 | qdrant `data/qdrant`（fastembed 本機 embedding） |
 
 - 前情提要只有 1200 字、每次都重壓，越舊的細節越模糊；章節紀錄補的就是這一塊。還沒摘要過的故事沒有章節紀錄。
-- 搜尋條件是「玩家這句話＋上一段回覆的結尾」，短句也找得到相關的事；`/continue` 用上一段回覆的結尾去找。
+- 用「玩家這句話」和「上一段回覆的結尾」各搜一次，依名次輪流合併，短句也找得到相關的事；`/continue` 用上一段回覆的結尾去找。
+- 檢索針對中文調整（`memory/zh_index.py`）：embedding 用 `BAAI/bge-small-zh-v1.5`（一次讀 512 tokens，放得下整則章節紀錄），關鍵字以相鄰兩字為一組比對。換模型或改斷詞時要一起換 `COLLECTION` 名稱，啟動時會自動重建索引並刪除舊索引，升級前請先備份。
 - 相關記憶與章節紀錄附在最新訊息而非 system，前面的歷史保持不變，可吃 prompt cache。
 - mem0 以 `user_id=頻道`、`run_id=故事` 劃分，故事之間互不干擾。
 - 記憶抽取與摘要在單一背景 worker 依序執行；`MEMORY_DELAY_SECONDS>0` 時等頻道閒置才整理（服務商並行數少時避免搶名額）。
@@ -96,7 +97,7 @@ uv sync
 uv run line-bot            # 讀 .env，連上 Discord / Telegram，HTTP 聽 PORT（預設 8080，提供頭像與 /healthz）
 ```
 
-首次啟動會下載 embedding 模型（約 220MB）。本機測試頭像需要 https，可用 `cloudflared tunnel --protocol http2 --url http://localhost:8080` 並設 `PUBLIC_URL`。
+首次啟動會下載 embedding 模型（約 90MB）。本機測試頭像需要 https，可用 `cloudflared tunnel --protocol http2 --url http://localhost:8080` 並設 `PUBLIC_URL`。
 
 ## 換模型
 

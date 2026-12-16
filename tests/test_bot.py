@@ -166,11 +166,24 @@ def test_continue_lets_npcs_act(bot, llm, mem):
     assert mem.queries == [CARD["opening_scene"][-200:]]
 
 
-def test_memory_query_adds_previous_reply_to_short_messages(bot, llm, mem):
+def test_player_line_and_previous_reply_are_searched_separately(bot, llm, mem):
     bot.respond("/new 王城", "c")
     bot.respond("好", "c")
-    assert mem.queries == ["好\n" + CARD["opening_scene"][-200:]]
-    assert mem.limits == [12]
+    assert mem.queries == ["好", CARD["opening_scene"][-200:]]
+    assert mem.limits == [12, 12]
+
+
+def test_recall_keeps_the_best_of_both_searches(bot, llm, mem, monkeypatch):
+    bot.respond("/new 王城", "c")
+    story = bot.stories.active("c")
+    bot.stories.update_summary(story.id, "前情", 0)
+    found = {"鑰匙": [f"玩家{n}" for n in range(12)]}
+    monkeypatch.setattr(mem, "search", lambda c, s, q, limit: found.get(q, ["玩家0", *(f"上文{n}" for n in range(11))]))
+    chapters = {"鑰匙": ["章甲", "章乙"]}
+    monkeypatch.setattr(mem, "search_chapters", lambda c, s, q, limit: chapters.get(q, ["章丙", "章丁"]))
+    memories, recalled = bot._recall(bot.stories.active("c"), ["鑰匙", "上一段"])
+    assert memories == ["玩家0", "玩家1", "上文0", "玩家2", "上文1", "玩家3", "上文2", "玩家4", "上文3", "玩家5", "上文4", "玩家6"]
+    assert recalled == ["章甲", "章丙"]
 
 
 def test_failed_memory_add_is_retried_on_the_next_turn(bot, mem):
@@ -346,7 +359,7 @@ def test_parse_script(text, want):
 def test_http_endpoints(tmp_path):
     settings = Settings(
         llm_provider="claude", llm_model=None, llm_api_key=None, llm_effort=None, history_turns=10,
-        memory_enabled=False, memory_llm_model=None, memory_embed_model="", data_dir=Path(tmp_path),
+        memory_enabled=False, memory_llm_model=None, data_dir=Path(tmp_path),
         discord_token=None,
     )
 

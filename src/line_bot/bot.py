@@ -5,6 +5,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from enum import Enum
+from itertools import zip_longest
 from pathlib import Path
 
 from . import story as st
@@ -118,13 +119,19 @@ def fit_history(system: str, history: list[Message], budget: int | None) -> list
     return kept
 
 
-def memory_query(text: str, recent: list[Message]) -> str:
-    """搜尋記憶用的字串：玩家這句話加上上一段回覆的結尾，「好」「然後呢」這種短句才找得到相關的事。"""
+def memory_queries(text: str, recent: list[Message]) -> list[str]:
+    """搜尋記憶用的字串：玩家這句話，以及上一段回覆的結尾（「好」「然後呢」這種短句要靠它才找得到相關的事）。
+
+    兩者分開搜：接成一句的話，較長的結尾會蓋過玩家真正提到的人事物。
+    """
     last = next((m.text for m in reversed(recent) if m.role == "assistant"), "")
-    tail = last[-QUERY_CONTEXT:]
-    if text == CONTINUE:
-        return tail
-    return f"{text}\n{tail}" if tail else text
+    return [q for q in ("" if text == CONTINUE else text, last[-QUERY_CONTEXT:]) if q.strip()]
+
+
+def merge_ranked(results: list[list[str]], limit: int) -> list[str]:
+    """依名次輪流取各次搜尋的結果，去掉重複，最多 limit 筆。"""
+    ranked = (item for rank in zip_longest(*results) for item in rank if item is not None)
+    return list(dict.fromkeys(ranked))[:limit]
 
 
 class _Interrupted(Exception):
@@ -353,7 +360,7 @@ class Bot:
 
     def _produce(self, s, said: str, query: str, recent: list[Message], emit) -> tuple[str | None, list[Beat]]:
         """對玩家的 said 生成回覆。成功回傳（完整回覆、尚未送出的段落）；失敗回傳（None、要給玩家看的說明）。"""
-        memories, chapters = self._recall(s, memory_query(query, recent))
+        memories, chapters = self._recall(s, memory_queries(query, recent))
         history = [*recent, Message("user", st.with_memories(said, memories, chapters))]
         if history[0].role == "assistant":
             history.insert(0, Message("user", STORY_START))
@@ -390,18 +397,18 @@ class Bot:
         self.chronicler.reply_replaced(chat_id, s.id, user_id)
         return Reply(beats, Kind.RETRY, s.id)
 
-    def _recall(self, s, query: str) -> tuple[list[str], list[str]]:
+    def _recall(self, s, queries: list[str]) -> tuple[list[str], list[str]]:
         """回傳（相關記憶、相關章節紀錄）；搜尋失敗就當作沒有，不擋對話。"""
-        if not query:
-            return [], []
         try:
-            memories = self.memory.search(s.chat_id, s.id, query, limit=MEMORY_LIMIT)
+            memories = [self.memory.search(s.chat_id, s.id, q, limit=MEMORY_LIMIT) for q in queries]
             # 章節紀錄在舊對話併入前情提要時才產生，還沒摘要過就不用找
-            chapters = self.memory.search_chapters(s.chat_id, s.id, query, limit=CHAPTER_LIMIT) if s.summary else []
+            chapters = [
+                self.memory.search_chapters(s.chat_id, s.id, q, limit=CHAPTER_LIMIT) for q in queries if s.summary
+            ]
         except Exception:
             log.exception("memory search failed")
             return [], []
-        return memories, chapters
+        return merge_ranked(memories, MEMORY_LIMIT), merge_ranked(chapters, CHAPTER_LIMIT)
 
     def _cast(self, chat_id: str) -> str:
         s = self.stories.active(chat_id)

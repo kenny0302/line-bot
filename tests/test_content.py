@@ -107,7 +107,7 @@ def test_avatar_endpoint(content, tmp_path):
     settings = Settings(
         llm_provider="claude",
         llm_model=None, llm_api_key=None, llm_effort=None, history_turns=10, memory_enabled=False,
-        memory_llm_model=None, memory_embed_model="", data_dir=tmp_path, content_dir=content,
+        memory_llm_model=None, data_dir=tmp_path, content_dir=content,
     )
     Library.load(content, tmp_path / "avatars")
 

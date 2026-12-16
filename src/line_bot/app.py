@@ -38,7 +38,6 @@ def build_memory(s: Settings, provider=None):
     return Mem0Memory(
         data_dir=s.data_dir,
         llm_config=llm_config,
-        embed_model=s.memory_embed_model,
         instructions=MEMORY_INSTRUCTIONS,
         # 記憶抽取是背景的結構化輸出，不需要推理；開著只會變慢、佔掉輸出額度
         no_thinking=s.llm_provider == "openai_compat",
