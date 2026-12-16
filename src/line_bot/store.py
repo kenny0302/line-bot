@@ -163,8 +163,8 @@ class StoryStore:
         with self._lock:
             return self._db.execute("SELECT COUNT(*) FROM messages WHERE story_id = ?", (story_id,)).fetchone()[0]
 
-    def active_with_recent(self, chat_id: str, limit: int) -> tuple[Story | None, list[tuple[int, Message]]]:
-        """進行中的故事，與它還沒併入前情提要的最後 limit 則訊息（舊到新）。
+    def active_with_recent(self, chat_id: str) -> tuple[Story | None, list[tuple[int, Message]]]:
+        """進行中的故事，與它還沒併入前情提要的全部訊息（舊到新）。
         兩者在同一個時間點讀出：背景剛好更新前情提要時，提要與近期訊息不會錯開而漏掉一段。"""
         with self._lock:
             row = self._db.execute(
@@ -175,20 +175,20 @@ class StoryStore:
             if row is None:
                 return None, []
             rows = self._db.execute(
-                "SELECT id, role, text FROM messages WHERE story_id = ? AND id > ? ORDER BY id DESC LIMIT ?",
-                (row[0], row[5], limit),
+                "SELECT id, role, text FROM messages WHERE story_id = ? AND id > ? ORDER BY id",
+                (row[0], row[5]),
             ).fetchall()
-        return self._story(row), [(r[0], Message(r[1], r[2])) for r in reversed(rows)]
+        return self._story(row), [(r[0], Message(r[1], r[2])) for r in rows]
 
-    def unsummarized(self, story_id: int, limit: int | None = None) -> list[tuple[int, Message]]:
-        """尚未併入前情提要的訊息，最多取最後 limit 則（舊到新）；沒給 limit 就全部。"""
+    def unsummarized(self, story_id: int) -> list[tuple[int, Message]]:
+        """尚未併入前情提要的訊息（舊到新）。"""
         with self._lock:
             rows = self._db.execute(
                 "SELECT m.id, m.role, m.text FROM messages m JOIN stories s ON s.id = m.story_id "
-                "WHERE m.story_id = ? AND m.id > s.summarized_upto ORDER BY m.id DESC LIMIT ?",
-                (story_id, -1 if limit is None else limit),
+                "WHERE m.story_id = ? AND m.id > s.summarized_upto ORDER BY m.id",
+                (story_id,),
             ).fetchall()
-        return [(r[0], Message(r[1], r[2])) for r in reversed(rows)]
+        return [(r[0], Message(r[1], r[2])) for r in rows]
 
     def update_summary(self, story_id: int, summary: str, upto: int) -> None:
         with self._lock, self._db:

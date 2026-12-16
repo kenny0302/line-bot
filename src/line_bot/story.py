@@ -204,8 +204,14 @@ def chapter(llm: Provider, msgs: list[Message]) -> str:
     return llm.chat(CHAPTER_SYSTEM, [Message("user", CHAPTER_PROMPT.format(transcript=transcript(msgs)))])
 
 
+def summary_prompt(summary: str, msgs: list[Message]) -> str:
+    return SUMMARY_PROMPT.format(summary=summary or "（尚無）", transcript=transcript(msgs))
+
+
+def summary_request(summary: str, msgs: list[Message]) -> str:
+    """整個摘要請求的文字，用來估計大小。"""
+    return SUMMARY_SYSTEM + summary_prompt(summary, msgs)
+
+
 def summarize(llm: Provider, summary: str, msgs: list[Message]) -> str:
-    return llm.chat(
-        SUMMARY_SYSTEM,
-        [Message("user", SUMMARY_PROMPT.format(summary=summary or "（尚無）", transcript=transcript(msgs)))],
-    )
+    return llm.chat(SUMMARY_SYSTEM, [Message("user", summary_prompt(summary, msgs))])

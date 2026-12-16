@@ -217,7 +217,7 @@ def test_discord_passes_display_name(tmp_path):
 
     asyncio.run(run())
     s = dc.bot.stories.active("discord:42")
-    assert [m.text for _, m in dc.bot.stories.unsummarized(s.id, 10)][-2] == "kenny：早安"
+    assert [m.text for _, m in dc.bot.stories.unsummarized(s.id)][-2] == "kenny：早安"
     assert dc.tree.get_command("name") is not None
 
 

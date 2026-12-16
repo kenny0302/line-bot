@@ -4,27 +4,17 @@ from collections.abc import Callable
 from concurrent.futures import Executor, ThreadPoolExecutor
 
 from . import story as st
-from .llm import Provider
+from .llm import Message, Provider
 from .memory import LongTermMemory
 from .store import StoryStore
+from .window import ContextWindow
 
 log = logging.getLogger(__name__)
 
 # 一次交給記憶抽取的訊息數（三輪左右），補做積壓時不會超出模型的 context
 MEMORY_BATCH = 6
-# 前情提要至少留下最後一輪（玩家一句、回覆一段）的原文，/retry 改寫它時不會碰到提要與章節紀錄
-LAST_TURN = 2
-
-
-def estimate_tokens(text: str) -> int:
-    """保守估計：中文約 1 字 1 token，英文會高估，寧可少送也不要超出 context。"""
-    return len(text)
-
-
-def context_budget(llm: Provider) -> int | None:
-    """system + 歷史可用的 token 數；有 context 上限的模型（例如 12K）要預留輸出空間。"""
-    max_context = getattr(llm, "max_context", None)
-    return max_context - getattr(llm, "max_tokens", 2048) - 512 if max_context else None
+# 章節紀錄寫失敗時的總嘗試次數；前情提要存檔後就不會再回頭補這一段
+CHAPTER_ATTEMPTS = 2
 
 
 class Chronicler:
@@ -39,7 +29,7 @@ class Chronicler:
         llm: Provider,
         stories: StoryStore,
         memory: LongTermMemory,
-        history_turns: int = 10,
+        window: ContextWindow,
         delay: float = 0,
         executor: Executor | None = None,
         timer: Callable[..., threading.Timer] = threading.Timer,
@@ -47,9 +37,7 @@ class Chronicler:
         self.llm = llm
         self.stories = stories
         self.memory = memory
-        # 近期原文保留則數；超過兩倍時把較舊的部分併入前情提要
-        self.keep = history_turns * 2
-        self.budget = context_budget(llm)
+        self.window = window
         # >0 時等聊天室閒置這麼多秒才整理，避免與下一輪對話搶並行額度
         self.delay = delay
         # 單一 worker：佇列順序就是執行順序
@@ -59,11 +47,15 @@ class Chronicler:
         self._lock = threading.Lock()
 
     def turn_finished(self, chat_id: str, story_id: int) -> None:
-        """這個故事剛多了一輪對話；閒置 delay 秒後整理。"""
+        """這個故事剛多了一輪對話；閒置 delay 秒後整理。對話快放不下時，前情提要不等閒置。"""
         key = (chat_id, story_id)
         if self.delay <= 0:
             self._queue.submit(self._after_turn, *key)
             return
+        # 連續聊天會一直重設計時器；等到閒置才做，舊對話會先被擠出 context
+        s = self.stories.get(story_id)
+        if s and self.window.to_fold(s, self.stories.unsummarized(story_id)):
+            self._queue.submit(self._summarize, story_id)
         with self._lock:
             if timer := self._timers.get(key):
                 timer.cancel()
@@ -112,8 +104,11 @@ class Chronicler:
             self._memorize(chat_id, story_id)
         except Exception:
             log.exception("memory add failed")
+        self._summarize(story_id)
+
+    def _summarize(self, story_id: int) -> None:
         try:
-            self._maybe_summarize(story_id)
+            self._fold(story_id)
         except Exception:
             log.exception("summarize failed")
 
@@ -123,39 +118,26 @@ class Chronicler:
             self.memory.add(chat_id, story_id, [m for _, m in batch])
             self.stories.update_memorized(story_id, batch[-1][0])
 
-    def _maybe_summarize(self, story_id: int) -> None:
-        s = self.stories.get(story_id)
-        if not s:
-            # 排進佇列之後故事被刪了（/restart）
-            return
-        # 一次讀完：先數再讀的話，中間多一輪會讓 limit 切掉最舊的訊息，它們就永遠不會被摘要
-        msgs = self.stories.unsummarized(story_id)
-        n = len(msgs)
-        retain = self.keep
-        if self.budget is not None:
-            # context 有限時依字數判斷：近期原文超過可用空間的 6 成就摘要，只留約 3 成
-            room = self.budget - estimate_tokens(st.system_prompt(s.card, s.summary))
-            total = sum(estimate_tokens(m.text) for _, m in msgs)
-            if n <= self.keep * 2 and total <= room * 0.6:
+    def _fold(self, story_id: int) -> None:
+        """把放不下的舊對話併入前情提要，直到 ContextWindow 說不必再併。"""
+        # 故事可能在排進佇列之後被刪了（/restart）
+        while s := self.stories.get(story_id):
+            old = self.window.to_fold(s, self.stories.unsummarized(story_id))
+            if not old:
                 return
-            retain, size = 0, 0
-            for _, m in reversed(msgs):
-                size += estimate_tokens(m.text)
-                if retain >= self.keep or size > room * 0.3:
-                    break
-                retain += 1
-        elif n <= self.keep * 2:
-            return
-        old = msgs[: n - max(retain, LAST_TURN)]
-        if not old:
-            return
-        summary = st.summarize(self.llm, s.summary, [m for _, m in old])
-        if not summary:
-            return
-        self.stories.update_summary(story_id, summary, old[-1][0])
-        # 提要會被反覆重壓；同一段原文另存一則章節紀錄，之後依相關度取回
-        try:
-            if chapter := st.chapter(self.llm, [m for _, m in old]).strip():
-                self.memory.add_chapter(s.chat_id, story_id, chapter)
-        except Exception:
-            log.exception("chapter failed")
+            msgs = [m for _, m in old]
+            summary = st.summarize(self.llm, s.summary, msgs)
+            if not summary:
+                return
+            self.stories.update_summary(story_id, summary, old[-1][0])
+            # 提要會被反覆重壓；同一段原文另存一則章節紀錄，之後依相關度取回
+            self._file_chapter(s.chat_id, story_id, msgs)
+
+    def _file_chapter(self, chat_id: str, story_id: int, msgs: list[Message]) -> None:
+        for _ in range(CHAPTER_ATTEMPTS):
+            try:
+                if chapter := st.chapter(self.llm, msgs).strip():
+                    self.memory.add_chapter(chat_id, story_id, chapter)
+                    return
+            except Exception:
+                log.exception("chapter failed")

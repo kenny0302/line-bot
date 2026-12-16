@@ -11,12 +11,13 @@ from pathlib import Path
 from . import story as st
 from .avatars import MAX_PIXELS, ImageTooLarge, identicon, square_png
 from .card import Card
-from .chronicle import Chronicler, estimate_tokens
+from .chronicle import Chronicler
 from .content import Library
 from .llm import Message, Provider, Refused
 from .memory import LongTermMemory
 from .store import StoryStore
 from .story import Beat
+from .window import ContextWindow
 
 log = logging.getLogger(__name__)
 
@@ -27,7 +28,6 @@ NO_RETRY = "沒有可以重新生成的回覆：要先有一輪對話（開場�
 RESTART_WORDS = ("確定", "confirm", "yes")
 
 MAX_PLAYER_NAME = 20
-STORY_START = "（故事開始）"
 CONTINUE = "（繼續）"
 
 # 每輪附上的相關記憶條數、章節紀錄則數
@@ -101,24 +101,6 @@ class Command:
     platforms: frozenset[str] | None = None
 
 
-def fit_history(system: str, history: list[Message], budget: int | None) -> list[Message]:
-    """從最舊的訊息開始丟，直到 system + 歷史放得進 budget；最新一則一定保留。"""
-    if budget is None:
-        return history
-    remaining = budget - estimate_tokens(system)
-    kept: list[Message] = []
-    for m in reversed(history):
-        cost = estimate_tokens(m.text)
-        if kept and cost > remaining:
-            break
-        kept.append(m)
-        remaining -= cost
-    kept.reverse()
-    if kept[0].role == "assistant":
-        kept.insert(0, Message("user", STORY_START))
-    return kept
-
-
 def memory_queries(text: str, recent: list[Message]) -> list[str]:
     """搜尋記憶用的字串：玩家這句話，以及上一段回覆的結尾（「好」「然後呢」這種短句要靠它才找得到相關的事）。
 
@@ -145,6 +127,7 @@ class Bot:
         stories: StoryStore,
         memory: LongTermMemory,
         chronicler: Chronicler,
+        window: ContextWindow,
         library: Library | None = None,
         public_url: str = "",
         avatar_dir: Path | None = None,
@@ -157,9 +140,7 @@ class Bot:
         # 頭像網址前綴（https），Discord 要能從外部取得圖片
         self.public_url = public_url.rstrip("/")
         self.avatar_dir = avatar_dir
-        # 近期原文保留則數與 context 預算，和前情提要的整理規則一致
-        self.keep = chronicler.keep
-        self.budget = chronicler.budget
+        self.window = window
         self._locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
 
     def respond(
@@ -273,6 +254,7 @@ class Bot:
                 return NO_STORY
             try:
                 npc = st.create_npc(self.llm, s.card, s.summary, idea)
+                card = s.card.with_npc(npc)
             except Refused:
                 return "抱歉，這個角色我沒辦法寫"
             except Exception:
@@ -280,8 +262,8 @@ class Bot:
                 return "建立角色失敗，請稍後再試"
             if npc["name"] in s.card.names():
                 return f"已經有叫「{npc['name']}」的角色了，換個構想試試"
-            self.stories.update_card(s.id, s.card.with_npc(npc))
-        return f"新角色加入：{npc['name']}\n{npc['appearance']}\n\n他會在合適的時機登場。"
+            self.stories.update_card(s.id, card)
+        return f"新角色加入：{npc['name']}\n{npc.get('appearance', '')}\n\n他會在合適的時機登場。"
 
     def _generate(self, system: str, history: list[Message], names: list[str], emit) -> tuple[str, list[Beat]]:
         """回傳（完整回覆、尚未送出的段落）。"""
@@ -345,7 +327,7 @@ class Bot:
         # 玩家訊息加上署名，NPC 才知道是誰在說話（多人同頻道也分得出來）；存檔也用署名版，歷史前綴保持穩定
         said = f"{speaker}：{text}" if speaker and text != CONTINUE else text
         with self._locks[chat_id]:
-            s, rows = self.stories.active_with_recent(chat_id, limit=self.keep * 2 + 4)
+            s, rows = self.stories.active_with_recent(chat_id)
             if not s:
                 return Reply([sys(NO_STORY)])
             recent = [m for _, m in rows]
@@ -361,11 +343,7 @@ class Bot:
     def _produce(self, s, said: str, query: str, recent: list[Message], emit) -> tuple[str | None, list[Beat]]:
         """對玩家的 said 生成回覆。成功回傳（完整回覆、尚未送出的段落）；失敗回傳（None、要給玩家看的說明）。"""
         memories, chapters = self._recall(s, memory_queries(query, recent))
-        history = [*recent, Message("user", st.with_memories(said, memories, chapters))]
-        if history[0].role == "assistant":
-            history.insert(0, Message("user", STORY_START))
-        system = st.system_prompt(s.card, s.summary)
-        history = fit_history(system, history, self.budget)
+        system, history = self.window.prompt(s, recent, said, memories, chapters)
         try:
             answer, beats = self._generate(system, history, s.card.names(), emit)
         except _Interrupted:
@@ -382,7 +360,7 @@ class Bot:
     def regenerate(self, chat_id: str, emit: Callable[[list[Beat]], None] | None = None) -> Reply:
         """重新生成最後一段回覆：玩家那句不變；新回覆成功才取代舊的，失敗時故事裡的舊回覆原樣保留。"""
         with self._locks[chat_id]:
-            s, rows = self.stories.active_with_recent(chat_id, limit=self.keep * 2 + 6)
+            s, rows = self.stories.active_with_recent(chat_id)
             if not s:
                 return Reply([sys(NO_STORY)])
             if len(rows) < 2 or rows[-1][1].role != "assistant" or rows[-2][1].role != "user":

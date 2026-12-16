@@ -5,6 +5,7 @@ from concurrent.futures import Future
 from line_bot.bot import Bot
 from line_bot.chronicle import Chronicler
 from line_bot.memory import NullMemory
+from line_bot.window import ContextWindow
 
 
 class SerialExecutor:
@@ -95,13 +96,15 @@ def fail_on(call, n, error=None, when=None):
 
 def make_bot(llm, stories, memory=None, *, history_turns=10, delay=0, executor=None, timer=None, **kw) -> Bot:
     memory = memory or NullMemory()
+    # 測試用的模型多半不限 context，沒寫就當作不限
+    window = ContextWindow(history_turns, getattr(llm, "input_budget", None))
     chronicler = Chronicler(
         llm,
         stories,
         memory,
-        history_turns=history_turns,
+        window,
         delay=delay,
         executor=executor or SerialExecutor(),
         **({"timer": timer} if timer else {}),
     )
-    return Bot(llm, stories, memory, chronicler, **kw)
+    return Bot(llm, stories, memory, chronicler, window, **kw)

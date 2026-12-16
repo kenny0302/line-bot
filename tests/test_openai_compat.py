@@ -1,16 +1,12 @@
 import pytest
-from support import make_bot as build_bot
 
 from line_bot import llm
-from line_bot.bot import STORY_START, fit_history
 from line_bot.llm import Message
 from line_bot.llm.openai_compat import extract_json, thinking_body
-from line_bot.memory import NullMemory
-from line_bot.store import StoryStore
 
 
-def test_extract_json_handles_think_and_fences():
-    assert extract_json('<think>嗯…</think>\n```json\n{"name": "凜"}\n```') == {"name": "凜"}
+def test_extract_json_handles_fences_and_chatter():
+    assert extract_json('\n```json\n{"name": "凜"}\n```') == {"name": "凜"}
     assert extract_json('好的：{"a": 1} 以上') == {"a": 1}
 
 
@@ -101,9 +97,27 @@ def test_reasoning_fallback_switches_to_low_effort_when_reasoning_is_mandatory()
     call = reasoning_fallback(create)
     assert call(model="m", extra_body={"reasoning": {"enabled": False}}) == "ok"
     assert seen == [{"reasoning": {"enabled": False}}, LOW_REASONING]
-    # 之後直接用最低強度，不再先撞一次 400
+    # 之後直接用最低強度，不再先撞一次 400；推理的額度另外加，不佔正文的
     assert call(model="m", extra_body={"reasoning": {"enabled": False}}) == "ok"
     assert seen[2:] == [LOW_REASONING]
+
+
+def test_reasoning_fallback_makes_room_for_the_reasoning():
+    from types import SimpleNamespace as NS
+
+    from line_bot.llm.openai_compat import OpenAICompat
+
+    def result(kwargs):
+        if kwargs["extra_body"] == {"reasoning": {"enabled": False}}:
+            raise bad_request(MANDATORY)
+        return NS(choices=[choice("你好")])
+
+    p = OpenAICompat(OPENROUTER, "k", "m", thinking="off")
+    p._client, completions = fake_client(result)
+    low = OpenAICompat(OPENROUTER, "k", "m", thinking="low").max_tokens
+    p.chat("sys", [])
+    p.chat("sys", [])
+    assert [c["max_tokens"] for c in completions.calls] == [p.max_tokens, low, low]
 
 
 def test_reasoning_fallback_leaves_other_errors_and_plain_calls_alone():
@@ -194,72 +208,69 @@ def test_create_requires_settings():
     with pytest.raises(ValueError):
         llm.create("openai_compat", model="m", api_key="k")
     p = llm.create("openai_compat", model="m", api_key="k", base_url="https://x/v1", max_context=12288)
-    assert p.max_context == 12288
-
-
-def test_fit_history_drops_oldest_and_keeps_latest():
-    h = [Message("user", "一" * 50), Message("assistant", "二" * 50), Message("user", "三" * 50), Message("assistant", "四" * 50), Message("user", "最新")]
-    assert fit_history("系" * 10, h, None) == h
-    kept = fit_history("系" * 10, h, 10 + 50 + 2)
-    assert [m.text for m in kept] == [STORY_START, "四" * 50, "最新"]
-    # 再小也保留最新一則
-    assert [m.text for m in fit_history("系" * 100, h, 10)] == ["最新"]
-
-
-class TinyLLM:
-    max_context, max_tokens = 3000, 1000
-
-    def __init__(self):
-        self.history, self.summaries = [], 0
-
-    def chat(self, system, history):
-        if "前情提要" in system and "小說編輯" in system:
-            self.summaries += 1
-            return "摘要"
-        self.history = list(history)
-        return "[旁白] " + "長" * 300
-
-
-def test_small_context_trims_and_summarizes_by_size(tmp_path):
-    from line_bot.content import Character, Scenario
-
-    sc = Scenario("s", "測試", "", [Character("c", "角色", description="設定")], opening="[角色] 開場")
-    b = build_bot(TinyLLM(), StoryStore(tmp_path / "s.db"), NullMemory(), history_turns=10)
-    assert b.budget == 3000 - 1000 - 512
-    b.library.scenarios.append(sc)
-    b.respond("/play s", "c")
-    for i in range(6):
-        b.respond(f"行動{i}", "c")
-    assert b.llm.summaries >= 1  # 字數超過門檻就摘要，不必等 20 則
-    sent = sum(len(m.text) for m in b.llm.history)
-    assert sent <= b.budget
-
-
-def test_the_last_turn_is_never_summarized(tmp_path):
-    from line_bot.content import Character, Scenario
-
-    class HugeReplies(TinyLLM):
-        def chat(self, system, history):
-            reply = super().chat(system, history)
-            return reply if reply == "摘要" else "[旁白] " + "長" * 900
-
-    sc = Scenario("s", "測試", "", [Character("c", "角色", description="設定")], opening="[角色] 開場")
-    b = build_bot(HugeReplies(), StoryStore(tmp_path / "s.db"), NullMemory(), history_turns=10)
-    b.library.scenarios.append(sc)
-    b.respond("/play s", "c")
-    for i in range(3):
-        b.respond(f"行動{i}", "c")
-    # 一段回覆就超過可用空間的 3 成，仍保留最後一輪原文，/retry 才有東西可改
-    s = b.stories.active("c")
-    assert b.llm.summaries >= 1
-    assert [m.text for _, m in b.stories.unsummarized(s.id, 50)] == ["行動2", "[旁白] " + "長" * 900]
+    # 扣掉回覆（含推理）的額度，再留一點餘裕
+    assert p.input_budget == 12288 - p.max_tokens - 512
+    assert llm.create("openai_compat", model="m", api_key="k", base_url="https://x/v1").input_budget is None
+    assert llm.create("claude", api_key="k").input_budget is None
 
 
 def test_to_traditional():
-    from line_bot.llm.openai_compat import to_traditional
+    from line_bot.zh import to_traditional
 
     assert to_traditional("推開橡木门") == "推開橡木門"
     assert to_traditional("「誰、誰討厭你了！」呼呼呼") == "「誰、誰討厭你了！」呼呼呼"
+
+
+def replies(text, finish="stop", size=1):
+    """同一段模型輸出，分別經過 chat 與每 size 個字一塊的 stream。"""
+    from types import SimpleNamespace as NS
+
+    from line_bot.llm.openai_compat import OpenAICompat
+
+    p = OpenAICompat(OPENROUTER, "k", "m")
+    p._client, _ = fake_client(NS(choices=[choice(text, finish)]))
+    whole = p.chat("sys", [])
+    chunks = [NS(choices=[choice(text[i : i + size], None)]) for i in range(0, len(text), size)]
+    p._client, _ = fake_client([*chunks, NS(choices=[]), NS(choices=[choice(None, finish)])])
+    return whole, "".join(p.stream("sys", []))
+
+
+SCRIPT = "[公主] （拨开头发）「房间很干净，但事情复杂。」\n[旁白] 皇后走了后面的门"
+
+
+@pytest.mark.parametrize("size", [1, 2, 3, 7, 1000])
+@pytest.mark.parametrize("lead", ["", "<think>头发很干净</think>\n", " <think></think>"])
+def test_reply_is_the_same_however_the_model_splits_it(lead, size):
+    want = "[公主] （撥開頭髮）「房間很乾淨，但事情複雜。」\n[旁白] 皇后走了後面的門"
+    whole, streamed = replies(lead + SCRIPT, size=size)
+    assert whole == want
+    assert streamed.strip() == want
+
+
+@pytest.mark.parametrize("size", [1, 5, 1000])
+def test_reasoning_cut_off_by_the_limit_is_not_a_reply(size, caplog):
+    assert replies("<think>玩家想要…我應該", "length", size) == ("", "")
+    assert caplog.text.count("finish_reason=length") == 2
+
+
+def test_short_reply_that_could_still_become_a_tag_is_kept():
+    assert replies("好") == ("好", "好")
+    assert replies("<3") == ("<3", "<3")
+
+
+def test_filtered_reply_is_a_refusal():
+    from types import SimpleNamespace as NS
+
+    from line_bot.llm import Refused
+    from line_bot.llm.openai_compat import OpenAICompat
+
+    p = OpenAICompat(OPENROUTER, "k", "m")
+    p._client, _ = fake_client(NS(choices=[choice("半", "content_filter")]))
+    with pytest.raises(Refused):
+        p.chat("sys", [])
+    p._client, _ = fake_client([NS(choices=[choice("半。", None)]), NS(choices=[choice(None, "content_filter")])])
+    with pytest.raises(Refused):
+        list(p.stream("sys", []))
 
 
 def test_limiter_retries_parallel_limit_and_serializes(monkeypatch):

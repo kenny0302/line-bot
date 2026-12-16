@@ -13,6 +13,7 @@ from .content import Library
 from .memory import NullMemory
 from .store import StoryStore
 from .story import MEMORY_INSTRUCTIONS
+from .window import ContextWindow
 
 log = logging.getLogger(__name__)
 
@@ -62,12 +63,14 @@ def create_app(settings: Settings | None = None, bot: Bot | None = None) -> Fast
         )
         stories = StoryStore(s.data_dir / "story.db")
         memory = build_memory(s, provider)
-        chronicler = Chronicler(provider, stories, memory, history_turns=s.history_turns, delay=s.memory_delay)
+        window = ContextWindow(s.history_turns, provider.input_budget)
+        chronicler = Chronicler(provider, stories, memory, window, delay=s.memory_delay)
         bot = Bot(
             llm=provider,
             stories=stories,
             memory=memory,
             chronicler=chronicler,
+            window=window,
             library=Library.load(s.content_dir, avatar_dir),
             public_url=s.public_url,
             avatar_dir=avatar_dir,

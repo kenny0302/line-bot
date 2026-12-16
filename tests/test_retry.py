@@ -50,7 +50,7 @@ def make(tmp_path, llm, memory=None):
 
 def saved(b):
     s = b.stories.active("c")
-    return [m.text for _, m in b.stories.unsummarized(s.id, 50)]
+    return [m.text for _, m in b.stories.unsummarized(s.id)]
 
 
 def test_retry_replaces_the_last_reply_and_keeps_what_the_player_said(tmp_path):

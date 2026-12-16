@@ -10,6 +10,9 @@ DEFAULT_MODEL = "claude-opus-5-5"
 
 
 class Claude:
+    # context 有 1M，前情提要會讓對話遠低於這個量
+    input_budget = None
+
     def __init__(self, model: str | None = None, api_key: str | None = None, effort: str | None = None):
         # api_key 為 None 時 SDK 自行讀 ANTHROPIC_API_KEY 等憑證
         self._client = anthropic.Anthropic(api_key=api_key)

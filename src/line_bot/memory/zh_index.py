@@ -3,7 +3,7 @@
 import logging
 import re
 
-from opencc import OpenCC
+from ..zh import to_simplified
 
 log = logging.getLogger(__name__)
 
@@ -13,14 +13,8 @@ _PREFIX = "line_bot"
 # 換模型、或改 to_simplified / keywords 的結果時要換名字，啟動時才會用新方式重建索引
 COLLECTION = f"{_PREFIX}-bge-small-zh-v1.5-bigram"
 
-_T2S = OpenCC("t2s")
 _RUNS = re.compile(r"[㐀-鿿]+|[^\W_㐀-鿿]+")
 _PAGE = 100
-
-
-def to_simplified(text: str) -> str:
-    """embedding 模型以簡體訓練，繁體先轉簡體檢索較準；只用在索引，存下來的原文不變。"""
-    return _T2S.convert(text)
 
 
 def keywords(text: str) -> str:
@@ -41,6 +35,7 @@ def install(memory) -> None:
     if not hasattr(main, "lemmatize_for_bm25"):
         raise RuntimeError("mem0 改版了：找不到 lemmatize_for_bm25，中文關鍵字搜尋接不上")
     main.lemmatize_for_bm25 = keywords
+    # 模型以簡體訓練，繁體先轉簡體檢索較準；只用在索引，存下來的原文不變
     embed = memory.embedding_model.embed
     memory.embedding_model.embed = lambda text, action=None: embed(to_simplified(text), action)
 
@@ -49,7 +44,8 @@ def migrate(memory) -> None:
     """把其他索引裡的記憶用目前的方式重建，成功才刪掉舊的；中途中斷的話，下次啟動會從頭重做。"""
     store = memory.vector_store
     for old in [c.name for c in store.client.get_collections().collections]:
-        if old == COLLECTION or not (old == _PREFIX or old.startswith(f"{_PREFIX}-")):
+        # mem0 的實體索引叫「<索引名稱>_entities」，裡面不是記憶，不能搬
+        if old == COLLECTION or old.endswith("_entities") or not (old == _PREFIX or old.startswith(f"{_PREFIX}-")):
             continue
         moved, offset = 0, None
         while True:

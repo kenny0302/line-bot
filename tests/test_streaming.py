@@ -52,7 +52,7 @@ def test_stream_saves_full_reply(tmp_path):
     b = make(tmp_path)
     run(b)
     s = b.stories.active("c")
-    assert [m.text for _, m in b.stories.unsummarized(s.id, 10)][-2:] == ["嗨", REPLY]
+    assert [m.text for _, m in b.stories.unsummarized(s.id)][-2:] == ["嗨", REPLY]
 
 
 def test_interrupted_stream_is_not_saved(tmp_path):
@@ -61,7 +61,7 @@ def test_interrupted_stream_is_not_saved(tmp_path):
     assert emitted  # 已經送出部分段落
     assert "回覆中斷" in rest[0].text
     s = b.stories.active("c")
-    assert [m.text for _, m in b.stories.unsummarized(s.id, 10)] == ["[久遠] 開場"]
+    assert [m.text for _, m in b.stories.unsummarized(s.id)] == ["[久遠] 開場"]
 
 
 def test_failure_before_any_beat_is_a_normal_error(tmp_path):
@@ -79,7 +79,7 @@ def test_stream_that_drops_before_any_beat_is_retried_once(tmp_path):
     assert llm.calls == 2
     assert len(emitted) == 3 and rest == [Beat("久遠", "「呼呼呼。」")]
     s = b.stories.active("c")
-    assert [m.text for _, m in b.stories.unsummarized(s.id, 10)][-2:] == ["嗨", REPLY]
+    assert [m.text for _, m in b.stories.unsummarized(s.id)][-2:] == ["嗨", REPLY]
 
 
 def test_interrupted_stream_is_not_retried(tmp_path):

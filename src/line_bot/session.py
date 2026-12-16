@@ -74,11 +74,18 @@ class ChannelSession[Place]:
                 await self.platform.delete(place, sent)
                 await self.platform.send(place, reply.beats)
                 return
-            await self.platform.send(place, reply.beats, sent)
-            if reply.kind is Kind.RETRY:
-                # 新回覆完整送出後才收回被取代的那段
-                await self.platform.delete(place, self._last_reply.pop((cid, reply.story_id), []))
-            if reply.kind in (Kind.STORY, Kind.RETRY):
-                self._last_reply[(cid, reply.story_id)] = sent
+            if reply.kind is Kind.NOTICE:
+                await self.platform.send(place, reply.beats)
+                return
+            key = (cid, reply.story_id)
+            replaced = self._last_reply.get(key, []) if reply.kind is Kind.RETRY else []
+            # 這輪已經存檔：後面送到一半失敗，畫面上的也算這一輪的，下次 /retry 要一起收回
+            try:
+                await self.platform.send(place, reply.beats, sent)
+            finally:
+                self._last_reply[key] = [*replaced, *sent]
+            # 新回覆完整送出後才收回被取代的那段
+            await self.platform.delete(place, replaced)
+            self._last_reply[key] = sent
         except Exception:
             log.exception("%s handle failed", self.platform.name)

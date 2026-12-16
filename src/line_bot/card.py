@@ -36,6 +36,13 @@ class Card:
     cast: tuple[dict, ...]
     opening_scene: str
 
+    def __post_init__(self):
+        # LLM 不一定照 schema 回覆；沒有名字的角色會讓之後每個用到名字的地方出錯
+        for npc in self.cast:
+            name = npc.get("name") if isinstance(npc, dict) else None
+            if not (isinstance(name, str) and name.strip()):
+                raise ValueError(f"角色沒有名字：{npc!r}")
+
     @classmethod
     def from_dict(cls, card: dict) -> Card:
         """讀入儲存或 LLM 產生的設定；相容單一角色的舊版角色卡。"""

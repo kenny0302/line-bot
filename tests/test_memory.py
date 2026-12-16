@@ -134,6 +134,15 @@ def test_interrupted_rebuild_keeps_the_old_index_and_finishes_next_time(open_mem
     assert names(memory) == [zh_index.COLLECTION]
 
 
+def test_rebuild_leaves_the_entity_index_alone(open_memory):
+    from qdrant_client.models import Distance, VectorParams
+
+    client = open_memory()._mem.vector_store.client
+    entities = f"{zh_index.COLLECTION}_entities"
+    client.create_collection(entities, vectors_config=VectorParams(size=2, distance=Distance.COSINE))
+    assert set(names(open_memory())) == {zh_index.COLLECTION, entities}
+
+
 def test_image_bundles_the_model_in_use():
     dockerfile = (Path(__file__).parent.parent / "Dockerfile").read_text()
     assert f"ARG EMBED_MODEL={zh_index.EMBED_MODEL}\n" in dockerfile

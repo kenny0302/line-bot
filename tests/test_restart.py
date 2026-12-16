@@ -49,7 +49,7 @@ def make(tmp_path, memory=None, **kw):
 
 def saved(b, story=None):
     s = story or b.stories.active("c")
-    return [m.text for _, m in b.stories.unsummarized(s.id, 50)]
+    return [m.text for _, m in b.stories.unsummarized(s.id)]
 
 
 def test_restart_asks_for_confirmation_and_changes_nothing(tmp_path):

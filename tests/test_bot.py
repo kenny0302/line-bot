@@ -8,12 +8,13 @@ from support import make_bot as build_bot
 
 from line_bot import story as st
 from line_bot.app import create_app
-from line_bot.bot import CONTINUE, HELP_TEXT, NO_STORY, STORY_START
+from line_bot.bot import CONTINUE, HELP_TEXT, NO_STORY
 from line_bot.config import Settings
 from line_bot.llm import Refused
 from line_bot.memory import NullMemory
 from line_bot.store import StoryStore
 from line_bot.story import Beat
+from line_bot.window import STORY_START
 
 
 def npc(name, secret="秘密"):
@@ -148,6 +149,24 @@ def test_chat_returns_beats_and_prompt_has_whole_cast(bot, llm):
     assert "【公主】" in llm.system and "【宰相】" in llm.system
     assert "暗中策劃政變" in llm.system  # 導演需要知道每個人的秘密
     assert texts(llm.history) == [STORY_START, CARD["opening_scene"], "@公主 我是來保護您的"]
+
+
+@pytest.mark.parametrize("broken", [{"appearance": "金髮"}, {"name": " "}, {"name": None}, "公主"])
+def test_generated_characters_without_a_name_never_become_a_story(bot, llm, monkeypatch, broken):
+    bot.respond("/new 王城", "c")
+    before = bot.stories.active("c")
+    monkeypatch.setattr(llm, "structured", lambda system, prompt, schema: {**CARD, "cast": [broken]})
+    assert "建立故事失敗" in plain(bot.respond("/new 壞掉的", "c").beats)[0]
+    monkeypatch.setattr(llm, "structured", lambda system, prompt, schema: broken)
+    assert "建立角色失敗" in plain(bot.respond("/addnpc 壞掉的", "c").beats)[0]
+    assert bot.stories.list("c") == [before]
+
+
+def test_new_character_may_lack_other_fields(bot, llm, monkeypatch):
+    bot.respond("/new 王城", "c")
+    monkeypatch.setattr(llm, "structured", lambda system, prompt, schema: {"name": "詩人"})
+    assert "新角色加入：詩人" in plain(bot.respond("/addnpc 詩人", "c").beats)[0]
+    assert bot.stories.active("c").card.names() == ["公主", "宰相", "詩人"]
 
 
 def test_cast_hides_secrets_for_generated_npcs(bot):
@@ -465,9 +484,9 @@ def test_recap_and_recent_messages_are_read_together(db):
     store.record_turn(s.id, "a", "b")
     (opening_id, _), *_ = store.unsummarized(s.id)
     store.update_summary(s.id, "摘要", opening_id)
-    story, rows = store.active_with_recent("c", 10)
+    story, rows = store.active_with_recent("c")
     assert story.summary == "摘要" and [m.text for _, m in rows] == ["a", "b"]
-    assert store.active_with_recent("other", 10) == (None, [])
+    assert store.active_with_recent("other") == (None, [])
 
 
 def test_restart_fills_in_a_missing_card_title(db):

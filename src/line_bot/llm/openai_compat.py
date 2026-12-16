@@ -2,28 +2,18 @@
 
 import json
 import logging
-import re
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any
 
 import openai
-from opencc import OpenCC
 
+from ..zh import traditional_stream
 from . import DEFAULT_THINKING, THINKING_LEVELS, Message, Refused
 
 log = logging.getLogger(__name__)
-
-_THINK = re.compile(r"<think>.*?</think>", re.S)
-_S2TW = OpenCC("s2tw")
-
-
-def to_traditional(text: str) -> str:
-    """只轉字形（门→門），不替換用詞；已是繁體的內容不受影響。"""
-    return _S2TW.convert(text)
-
 
 class Limiter:
     """服務商的並行請求上限（例如 ArliAI 免費方案 1 個）：主對話與 mem0 共用，排隊執行並在超限時重試。"""
@@ -81,6 +71,14 @@ def thinking_body(level: str, base_url: str | None = None) -> dict | None:
 LOW_REASONING = {"reasoning": {"effort": "low"}}
 
 
+def _with_low_reasoning(kwargs: dict) -> dict:
+    """改用最低推理強度；原本沒替推理留額度，一併加大上限，正文才不會被擠掉。"""
+    out = {**kwargs, "extra_body": LOW_REASONING}
+    if "max_tokens" in kwargs:
+        out["max_tokens"] = kwargs["max_tokens"] + REASONING_TOKENS["low"]
+    return out
+
+
 def reasoning_fallback(create: Callable) -> Callable:
     """有些 OpenRouter 模型不允許關閉推理（400 Reasoning is mandatory）：改用最低強度重送，之後都沿用。
 
@@ -91,7 +89,7 @@ def reasoning_fallback(create: Callable) -> Callable:
     def call(*args, **kwargs):
         nonlocal low
         if low and kwargs.get("extra_body"):
-            kwargs["extra_body"] = LOW_REASONING
+            kwargs = _with_low_reasoning(kwargs)
         try:
             return create(*args, **kwargs)
         except openai.BadRequestError as e:
@@ -99,13 +97,31 @@ def reasoning_fallback(create: Callable) -> Callable:
                 raise
             log.warning("模型不允許關閉推理，改用最低推理強度")
             low = True
-            return create(*args, **{**kwargs, "extra_body": LOW_REASONING})
+            return create(*args, **_with_low_reasoning(kwargs))
 
     return call
 
 
+def without_thinking(pieces: Iterable[str]) -> Iterator[str]:
+    """去掉開頭的 <think>…</think>；思考還沒結束就被截斷時沒有正文。"""
+    tag, buf, body = "<think>", "", False
+    for piece in pieces:
+        if body:
+            yield piece
+            continue
+        buf += piece
+        if not tag.startswith(buf.lstrip()[: len(tag)]):
+            body = True
+            yield buf
+        elif "</think>" in buf:
+            body = True
+            yield buf.split("</think>", 1)[1]
+    if not body and not buf.lstrip().startswith(tag):
+        yield buf
+
+
 def extract_json(text: str) -> dict[str, Any]:
-    text = _THINK.sub("", text).strip()
+    text = text.strip()
     if text.startswith("```"):
         text = text.strip("`").removeprefix("json").strip()
     start, end = text.find("{"), text.rfind("}")
@@ -123,22 +139,19 @@ class OpenAICompat:
         max_tokens: int = BODY_TOKENS,
         thinking: str = DEFAULT_THINKING,
         limiter: Limiter | None = None,
-        traditional: bool = True,
     ):
         if thinking not in THINKING_LEVELS:
             raise ValueError(f"thinking 必須是 {' / '.join(THINKING_LEVELS)}，收到 {thinking!r}")
         # 不用 SDK 自動重試：逾時重送時原請求仍在服務端排隊，會變成兩個並行請求
         self._client = openai.OpenAI(base_url=base_url, api_key=api_key, timeout=600, max_retries=0)
         self.model = model
-        # bot 依此裁剪送出的歷史；None 表示不限
-        self.max_context = max_context
-        # 含推理的額度；bot 也用它估算要留多少 context 給輸出
+        # 含推理的額度
         self.max_tokens = max_tokens + REASONING_TOKENS[thinking]
+        self.input_budget = max_context - self.max_tokens - REASONING_TOKENS["low"] if max_context else None
         self._extra = thinking_body(thinking, base_url)
         # 每次呼叫才取 self._client，測試可以換掉 client
         self._complete = reasoning_fallback(lambda **kwargs: self._client.chat.completions.create(**kwargs))
         self.limiter = limiter or Limiter(None)
-        self._traditional = traditional
 
     def _warn_empty(self, finish_reason: str | None) -> None:
         # 空回覆時服務端仍回 200，不記下來就看不出原因
@@ -147,65 +160,47 @@ class OpenAICompat:
             self.model, finish_reason, self.max_tokens,
         )
 
-    def _create(self, system: str, messages: list[dict], **kwargs) -> str:
-        resp = self.limiter.call(
-            self._complete,
+    def _reply(self, choices: Iterable[tuple[str | None, str | None]]) -> Iterator[str]:
+        """把模型的原始輸出（內容、finish_reason）變成給故事用的正文；串流與否都走這裡。"""
+        finish = None
+
+        def pieces() -> Iterator[str]:
+            nonlocal finish
+            for content, reason in choices:
+                if reason == "content_filter":
+                    raise Refused("content_filter")
+                finish = reason or finish
+                yield content or ""
+
+        wrote = False
+        for text in traditional_stream(without_thinking(pieces())):
+            wrote = wrote or bool(text.strip())
+            yield text
+        if not wrote:
+            self._warn_empty(finish)
+
+    def _request(self, system: str, messages: list[dict], **kwargs) -> dict:
+        return dict(
             model=self.model,
             messages=[{"role": "system", "content": system}, *messages],
             max_tokens=self.max_tokens,
             extra_body=self._extra,
             **kwargs,
         )
-        choice = resp.choices[0]
-        if choice.finish_reason == "content_filter":
-            raise Refused("content_filter")
-        text = _THINK.sub("", choice.message.content or "").strip()
-        if not text:
-            self._warn_empty(choice.finish_reason)
-        return to_traditional(text) if self._traditional else text
+
+    def _create(self, system: str, messages: list[dict], **kwargs) -> str:
+        choice = self.limiter.call(self._complete, **self._request(system, messages, **kwargs)).choices[0]
+        return "".join(self._reply([(choice.message.content, choice.finish_reason)])).strip()
 
     def chat(self, system: str, history: Sequence[Message]) -> str:
         return self._create(system, [{"role": m.role, "content": m.text} for m in history])
 
     def stream(self, system: str, history: Sequence[Message]) -> Iterator[str]:
-        messages = [{"role": "system", "content": system}, *({"role": m.role, "content": m.text} for m in history)]
+        messages = [{"role": m.role, "content": m.text} for m in history]
         with self.limiter.slot():
-            resp = self.limiter.retry(
-                self._complete,
-                model=self.model,
-                messages=messages,
-                max_tokens=self.max_tokens,
-                extra_body=self._extra,
-                stream=True,
-            )
-            buf, thinking, wrote, finish = "", None, False, None
-            for chunk in resp:
-                if not chunk.choices:
-                    continue
-                choice = chunk.choices[0]
-                if choice.finish_reason == "content_filter":
-                    raise Refused("content_filter")
-                finish = choice.finish_reason or finish
-                piece = choice.delta.content or ""
-                if thinking is not False:
-                    # 開頭的 <think>…</think> 先暫存，結束後才吐出正文
-                    buf += piece
-                    if thinking is None and len(buf.lstrip()) >= 7:
-                        thinking = buf.lstrip().startswith("<think>")
-                    if thinking and "</think>" in buf:
-                        piece, thinking = buf.split("</think>", 1)[1], False
-                    elif thinking is False:
-                        piece = buf
-                    else:
-                        continue
-                if piece:
-                    wrote = True
-                    yield to_traditional(piece) if self._traditional else piece
-            if thinking is None and buf:
-                wrote = True
-                yield to_traditional(buf) if self._traditional else buf
-            if not wrote:
-                self._warn_empty(finish)
+            chunks = self.limiter.retry(self._complete, **self._request(system, messages, stream=True))
+            choices = (chunk.choices[0] for chunk in chunks if chunk.choices)
+            yield from self._reply((c.delta.content, c.finish_reason) for c in choices)
 
     def structured(self, system: str, prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
         messages = [{"role": "user", "content": prompt}]

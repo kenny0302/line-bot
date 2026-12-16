@@ -21,6 +21,9 @@ DEFAULT_THINKING = "medium"
 
 
 class Provider(Protocol):
+    # 輸入（system + 對話）可用的 token 數，已扣掉留給輸出的部分；None 表示不限
+    input_budget: int | None
+
     def chat(self, system: str, history: Sequence[Message]) -> str: ...
 
     def stream(self, system: str, history: Sequence[Message]) -> Iterator[str]:

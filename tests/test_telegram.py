@@ -127,7 +127,7 @@ def test_passes_display_name_and_separates_chats(tmp_path):
 
     asyncio.run(run())
     s = ch.bot.stories.active("telegram:42")
-    assert [m.text for _, m in ch.bot.stories.unsummarized(s.id, 10)][-2] == "kenny：早安"
+    assert [m.text for _, m in ch.bot.stories.unsummarized(s.id)][-2] == "kenny：早安"
     assert ch.bot.stories.active("telegram:43") is None
 
 

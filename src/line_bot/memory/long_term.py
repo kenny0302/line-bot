@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Protocol
 
 from ..llm import Message
+from ..zh import to_traditional
 from . import zh_index
 
 log = logging.getLogger(__name__)
@@ -48,8 +49,6 @@ class NullMemory:
 
 
 def _texts(result) -> list[str]:
-    from ..llm.openai_compat import to_traditional
-
     items = result.get("results", []) if isinstance(result, dict) else result
     return [to_traditional(it["memory"]) for it in items if it.get("memory")]
 
