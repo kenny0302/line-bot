@@ -10,7 +10,6 @@ from typing import Any
 
 import openai
 
-from ..zh import traditional_stream
 from . import DEFAULT_THINKING, THINKING_LEVELS, Message, Refused
 
 log = logging.getLogger(__name__)
@@ -171,9 +170,10 @@ class OpenAICompat:
                 yield content or ""
 
         wrote = False
-        for text in traditional_stream(without_thinking(pieces())):
+        for text in without_thinking(pieces()):
             wrote = wrote or bool(text.strip())
-            yield text
+            if text:
+                yield text
         if not wrote:
             self._warn_empty(finish)
 

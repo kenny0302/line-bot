@@ -6,7 +6,7 @@ from concurrent.futures import Executor, ThreadPoolExecutor
 from . import story as st
 from .llm import Message, Provider, Refused
 from .memory import LongTermMemory
-from .store import StoryStore
+from .store import Story, StoryStore
 from .window import ContextWindow
 
 log = logging.getLogger(__name__)
@@ -124,27 +124,27 @@ class Chronicler:
 
     def _memorize(self, chat_id: str, story_id: int) -> None:
         """把還沒進長期記憶的對話分批抽成事實存起來；成功才推進進度，失敗的留到下一輪或重啟後再補。"""
-        while batch := self.stories.unmemorized(story_id, MEMORY_BATCH):
-            if self.extractor and (facts := self._extract(chat_id, story_id, batch)):
+        while (s := self.stories.get(story_id)) and (batch := self.stories.unmemorized(story_id, MEMORY_BATCH)):
+            if self.extractor and (facts := self._extract(s, batch)):
                 self.memory.add(chat_id, story_id, facts)
             self.stories.update_memorized(story_id, batch[-1][0])
 
-    def _extract(self, chat_id: str, story_id: int, batch: list[tuple[int, Message]]) -> list[str]:
+    def _extract(self, s: Story, batch: list[tuple[int, Message]]) -> list[str]:
         first, msgs = batch[0][0], [m for _, m in batch]
-        known = self.memory.search(chat_id, story_id, st.transcript(msgs), limit=MEMORY_KNOWN)
-        before = self.stories.before(story_id, first, MEMORY_LEAD_IN)
-        key = (story_id, first)
+        known = self.memory.search(s.chat_id, s.id, st.transcript(msgs), limit=MEMORY_KNOWN)
+        before = self.stories.before(s.id, first, MEMORY_LEAD_IN)
+        key = (s.id, first)
         try:
-            facts = st.extract_facts(self.extractor, known, before, msgs)
+            facts = st.extract_facts(self.extractor, s.card, known, before, msgs)
         except Refused:
             # 同一段再送也是拒答
-            log.warning("story %s：模型拒絕抽取第 %d 則起的對話，這段不進長期記憶", story_id, first)
+            log.warning("story %s：模型拒絕抽取第 %d 則起的對話，這段不進長期記憶", s.id, first)
             facts = []
         except ValueError:
             self._invalid[key] = self._invalid.get(key, 0) + 1
             if self._invalid[key] < MEMORY_ATTEMPTS:
                 raise
-            log.exception("story %s：第 %d 則起的對話抽取 %d 次都不合格，跳過", story_id, first, MEMORY_ATTEMPTS)
+            log.exception("story %s：第 %d 則起的對話抽取 %d 次都不合格，跳過", s.id, first, MEMORY_ATTEMPTS)
             facts = []
         self._invalid.pop(key, None)
         return facts
@@ -157,18 +157,18 @@ class Chronicler:
             if not old:
                 return
             msgs = [m for _, m in old]
-            summary = st.summarize(self.llm, s.summary, msgs)
+            summary = st.summarize(self.llm, s.card, s.summary, msgs)
             if not summary:
                 return
             self.stories.update_summary(story_id, summary, old[-1][0])
             # 提要會被反覆重壓；同一段原文另存一則章節紀錄，之後依相關度取回
-            self._file_chapter(s.chat_id, story_id, msgs)
+            self._file_chapter(s, msgs)
 
-    def _file_chapter(self, chat_id: str, story_id: int, msgs: list[Message]) -> None:
+    def _file_chapter(self, s: Story, msgs: list[Message]) -> None:
         for _ in range(CHAPTER_ATTEMPTS):
             try:
-                if chapter := st.chapter(self.llm, msgs).strip():
-                    self.memory.add_chapter(chat_id, story_id, chapter)
+                if chapter := st.chapter(self.llm, s.card, msgs).strip():
+                    self.memory.add_chapter(s.chat_id, s.id, chapter)
                     return
             except Exception:
                 log.exception("chapter failed")

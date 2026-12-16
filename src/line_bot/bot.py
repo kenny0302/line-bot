@@ -18,6 +18,7 @@ from .memory import LongTermMemory
 from .store import StoryStore
 from .story import Beat
 from .window import ContextWindow
+from .zh import to_traditional, traditional_stream
 
 log = logging.getLogger(__name__)
 
@@ -265,15 +266,18 @@ class Bot:
             self.stories.update_card(s.id, card)
         return f"新角色加入：{npc['name']}\n{npc.get('appearance', '')}\n\n他會在合適的時機登場。"
 
-    def _generate(self, system: str, history: list[Message], names: list[str], emit) -> tuple[str, list[Beat]]:
-        """回傳（完整回覆、尚未送出的段落）。"""
+    def _generate(
+        self, system: str, history: list[Message], card: Card, keep: list[str], emit
+    ) -> tuple[str, list[Beat]]:
+        """回傳（完整回覆、尚未送出的段落）。keep 是簡轉繁時不能改的名字。"""
+        names = card.names()
         if emit is None or not hasattr(self.llm, "stream"):
-            answer = self.llm.chat(system, history)
+            answer = to_traditional(self.llm.chat(system, history), keep)
             return answer, st.parse_script(answer, names)
         for attempt in range(STREAM_ATTEMPTS):
             answer, sent = "", 0
             try:
-                for piece in self.llm.stream(system, history):
+                for piece in traditional_stream(self.llm.stream(system, history), keep):
                     answer += piece
                     # parse_script 會合併同角色的連續段落，所以除了最後一段，其餘都已定稿
                     done = st.parse_script(answer, names)[:-1]
@@ -345,7 +349,7 @@ class Bot:
         memories, chapters = self._recall(s, memory_queries(query, recent))
         system, history = self.window.prompt(s, recent, said, memories, chapters)
         try:
-            answer, beats = self._generate(system, history, s.card.names(), emit)
+            answer, beats = self._generate(system, history, s.card, st.proper_names(s.card, [*recent, Message("user", said)]), emit)
         except _Interrupted:
             return None, [sys("（回覆中斷了，這段不會記錄，請再傳一次）")]
         except Refused:

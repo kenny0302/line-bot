@@ -1,11 +1,13 @@
 """沈浸式小說：多角色陣容、劇本格式、提示詞組裝、前情提要。"""
 
+import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .llm import Message, Provider
+from .zh import to_traditional, written_in_simplified
 
 if TYPE_CHECKING:
     from .card import Card
@@ -210,22 +212,49 @@ def with_memories(text: str, memories: Sequence[str], chapters: Sequence[str] = 
     return "\n\n".join([*parts, text])
 
 
+def proper_names(card: "Card", msgs: Sequence[Message]) -> list[str]:
+    """簡轉繁時不能改的名字：陣容，以及 msgs 裡署名的玩家。"""
+    players = (m.text.partition("：") for m in msgs if m.role == "user")
+    return list(dict.fromkeys([*card.names(), *(name for name, signed, _ in players if signed)]))
+
+
+def _traditional(value: Any, names: Sequence[str]) -> Any:
+    """把結構化輸出裡的每段文字轉成繁體。"""
+    if isinstance(value, str):
+        return to_traditional(value, names)
+    if isinstance(value, list):
+        return [_traditional(v, names) for v in value]
+    if isinstance(value, dict):
+        return {k: _traditional(v, names) for k, v in value.items()}
+    return value
+
+
+def _new_names(made: dict, npcs: Any) -> list[str]:
+    """模型剛取的名字。用繁體寫的照原樣保留；用簡體寫的和其他文字一起轉。"""
+    if not isinstance(npcs, list) or written_in_simplified(json.dumps(made, ensure_ascii=False)):
+        return []
+    return [npc["name"] for npc in npcs if isinstance(npc, dict) and isinstance(npc.get("name"), str)]
+
+
 def create_card(llm: Provider, idea: str) -> dict:
-    return llm.structured(CARD_SYSTEM, CARD_PROMPT.format(fmt=SCRIPT_FORMAT, idea=idea), CARD_SCHEMA)
+    made = llm.structured(CARD_SYSTEM, CARD_PROMPT.format(fmt=SCRIPT_FORMAT, idea=idea), CARD_SCHEMA)
+    return _traditional(made, _new_names(made, made.get("cast")))
 
 
 def create_npc(llm: Provider, card: "Card", summary: str, idea: str) -> dict:
     prompt = NPC_PROMPT.format(story=card.render(), summary=summary or "（尚無）", idea=idea)
-    return llm.structured(CARD_SYSTEM, prompt, NPC_SCHEMA)
+    made = llm.structured(CARD_SYSTEM, prompt, NPC_SCHEMA)
+    return _traditional(made, [*card.names(), *_new_names(made, [made])])
 
 
 def transcript(msgs: Sequence[Message]) -> str:
     return "\n\n".join(f"[玩家] {m.text}" if m.role == "user" else m.text for m in msgs)
 
 
-def chapter(llm: Provider, msgs: list[Message]) -> str:
+def chapter(llm: Provider, card: "Card", msgs: list[Message]) -> str:
     """把一段原文寫成獨立的章節紀錄；不像前情提要會被反覆重壓，細節不隨時間流失。"""
-    return llm.chat(CHAPTER_SYSTEM, [Message("user", CHAPTER_PROMPT.format(transcript=transcript(msgs)))])
+    text = llm.chat(CHAPTER_SYSTEM, [Message("user", CHAPTER_PROMPT.format(transcript=transcript(msgs)))])
+    return to_traditional(text, proper_names(card, msgs))
 
 
 def summary_prompt(summary: str, msgs: list[Message]) -> str:
@@ -237,12 +266,13 @@ def summary_request(summary: str, msgs: list[Message]) -> str:
     return SUMMARY_SYSTEM + summary_prompt(summary, msgs)
 
 
-def summarize(llm: Provider, summary: str, msgs: list[Message]) -> str:
-    return llm.chat(SUMMARY_SYSTEM, [Message("user", summary_prompt(summary, msgs))])
+def summarize(llm: Provider, card: "Card", summary: str, msgs: list[Message]) -> str:
+    text = llm.chat(SUMMARY_SYSTEM, [Message("user", summary_prompt(summary, msgs))])
+    return to_traditional(text, proper_names(card, msgs))
 
 
 def extract_facts(
-    llm: Provider, known: Sequence[str], before: Sequence[Message], msgs: Sequence[Message]
+    llm: Provider, card: "Card", known: Sequence[str], before: Sequence[Message], msgs: Sequence[Message]
 ) -> list[str]:
     """從 msgs 擷取值得長期記住的新事實；模型的輸出不合格時丟 ValueError，不當成「沒有事實」。"""
     prompt = FACTS_PROMPT.format(
@@ -253,4 +283,5 @@ def extract_facts(
     facts = llm.structured(FACTS_SYSTEM, prompt, FACTS_SCHEMA).get("facts")
     if not isinstance(facts, list) or not all(isinstance(f, str) for f in facts):
         raise ValueError(f"記憶抽取的格式不對：{facts!r}")
-    return [f.strip() for f in facts if f.strip()]
+    names = proper_names(card, [*before, *msgs])
+    return [to_traditional(f.strip(), names) for f in facts if f.strip()]

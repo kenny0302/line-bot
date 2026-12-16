@@ -90,6 +90,12 @@ def test_same_fact_is_stored_once_per_story(open_memory):
     assert memory.search_chapters("c", 1, "鑰匙") == []
 
 
+def test_names_in_stored_facts_come_back_unchanged(open_memory):
+    memory, fact = open_memory(), "阿岳把信交給余安。"
+    memory.add("c", 1, [fact])
+    assert memory.list("c", 1) == memory.search("c", 1, "阿岳") == [fact]
+
+
 def test_storing_facts_never_calls_mem0s_own_llm(open_memory, monkeypatch):
     memory = open_memory()
     monkeypatch.setattr(memory._mem.llm, "generate_response", lambda *a, **k: pytest.fail("不該經過 mem0 的 LLM"))

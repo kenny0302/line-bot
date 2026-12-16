@@ -231,13 +231,6 @@ def test_create_requires_settings():
     assert llm.create("claude", api_key="k").input_budget is None
 
 
-def test_to_traditional():
-    from line_bot.zh import to_traditional
-
-    assert to_traditional("推開橡木门") == "推開橡木門"
-    assert to_traditional("「誰、誰討厭你了！」呼呼呼") == "「誰、誰討厭你了！」呼呼呼"
-
-
 def replies(text, finish="stop", size=1):
     """同一段模型輸出，分別經過 chat 與每 size 個字一塊的 stream。"""
     from types import SimpleNamespace as NS
@@ -252,16 +245,14 @@ def replies(text, finish="stop", size=1):
     return whole, "".join(p.stream("sys", []))
 
 
-SCRIPT = "[公主] （拨开头发）「房间很干净，但事情复杂。」\n[旁白] 皇后走了后面的门"
+SCRIPT = "[公主] （拨开头发）「你好。」\n[旁白] 皇后走了"
 
 
 @pytest.mark.parametrize("size", [1, 2, 3, 7, 1000])
 @pytest.mark.parametrize("lead", ["", "<think>头发很干净</think>\n", " <think></think>"])
 def test_reply_is_the_same_however_the_model_splits_it(lead, size):
-    want = "[公主] （撥開頭髮）「房間很乾淨，但事情複雜。」\n[旁白] 皇后走了後面的門"
     whole, streamed = replies(lead + SCRIPT, size=size)
-    assert whole == want
-    assert streamed.strip() == want
+    assert whole == streamed.strip() == SCRIPT
 
 
 @pytest.mark.parametrize("size", [1, 5, 1000])

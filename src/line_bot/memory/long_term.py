@@ -7,7 +7,6 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol
 
-from ..zh import to_traditional
 from . import zh_index
 
 
@@ -49,7 +48,7 @@ class NullMemory:
 
 def _texts(result) -> list[str]:
     items = result.get("results", []) if isinstance(result, dict) else result
-    return [to_traditional(it["memory"]) for it in items if it.get("memory")]
+    return [it["memory"] for it in items if it.get("memory")]
 
 
 class Mem0Memory:
