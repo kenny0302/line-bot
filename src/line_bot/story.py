@@ -163,6 +163,74 @@ CHAPTER_PROMPT = """把以下這段劇情寫成章節紀錄。之後的劇情提
 </劇情>"""
 
 
+IMAGE_SYSTEM = "你是小說插畫的分鏡師，替繪圖模型寫畫面描述。"
+
+# 明確的性與裸露會被繪圖服務擋下，陣容裡也常有學生，所以一律畫成適合所有人看的畫面
+IMAGE_PROMPT = """替「這一段」選一個最有代表性的瞬間，寫成給繪圖模型的英文描述。
+- 只寫看得見的：場景、光線、在場的人各自的外貌、衣著、姿勢、表情，以及鏡頭的遠近與角度。
+- 外貌依照設定，設定沒提到的就從簡。繪圖模型不認識角色，用外貌稱呼，不要寫名字。
+- 「前文」與設定只用來看懂這一段；不要畫出還沒發生的事或角色的秘密。
+- 畫面要適合所有年齡：不裸露、沒有性行為、不血腥。原文有這類內容時，改畫同一幕的表情、氣氛或環境。
+- 風格是細緻的日系輕小說插畫，畫面裡不要有文字或對話框。
+- 120 個英文單字以內，只輸出描述本身。
+
+<設定>
+{card}
+</設定>
+
+<前文>
+{before}
+</前文>
+
+<這一段>
+{reply}
+</這一段>"""
+
+
+READING_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "lines": {
+            "type": "array",
+            "description": "每句對白一筆，順序與編號和原文相同",
+            "items": _obj({"text": "日文對白", "tone": "語氣指示，英文"}, {"number": {"type": "integer"}, "voice": {"type": "integer", "description": "聲音編號"}}),
+        },
+    },
+    "required": ["lines"],
+    "additionalProperties": False,
+}
+
+READING_SYSTEM = "你是日語廣播劇的配音導演，把中文對白翻成自然的日語口語，並指導配音員怎麼說。"
+
+READING_PROMPT = """把「對白」逐句翻成日文，並決定每句的語氣。
+- text 是配音員要唸的日文：依角色的性格、身分、年齡與對聽話者的關係，選擇第一人稱、稱呼、敬語與語尾；意思不增不減。
+  要翻成日文，不能照抄中文；人名與容易唸錯的漢字改寫成假名，同一個名字每次都用同樣的唸法。
+- tone 用 10 個英文單字以內寫出這句的情緒、快慢與力道，例如 haughty and clipped, hiding embarrassment。
+  先依角色的性格定調，再依這一刻的情境調整；不同角色要有明顯差別。只寫聲音，不寫動作、劇情或秘密。
+- voice 是說這句的角色用的聲音，填「可用的聲音」的編號；要符合角色的性別、年齡與氣質。同一個角色每句都用同一個，不同角色不要選同一個。
+- 「設定」「前文」「這一段」只用來看懂對白，不要翻譯。
+
+<設定>
+{card}
+</設定>
+
+<前文>
+{before}
+</前文>
+
+<這一段>
+{reply}
+</這一段>
+
+<可用的聲音>
+{voices}
+</可用的聲音>
+
+<對白>
+{lines}
+</對白>"""
+
+
 @dataclass(frozen=True)
 class Beat:
     """一段輸出；speaker 為 None 表示系統訊息（不顯示角色名）。"""
@@ -269,6 +337,60 @@ def summary_request(summary: str, msgs: list[Message]) -> str:
 def summarize(llm: Provider, card: "Card", summary: str, msgs: list[Message]) -> str:
     text = llm.chat(SUMMARY_SYSTEM, [Message("user", summary_prompt(summary, msgs))])
     return to_traditional(text, proper_names(card, msgs))
+
+
+def image_prompt(llm: Provider, card: "Card", before: Sequence[Message], reply: Message) -> str:
+    """把一段回覆寫成繪圖模型用的英文畫面描述。"""
+    prompt = IMAGE_PROMPT.format(card=card.render(), before=transcript(before) or "（無）", reply=reply.text)
+    return llm.chat(IMAGE_SYSTEM, [Message("user", prompt)]).strip()
+
+
+_KANA = re.compile(r"[ぁ-ヿ]")
+
+
+@dataclass(frozen=True)
+class Performance:
+    """一句對白怎麼唸：日文、英文的語氣指示、模型替這個角色選的聲音（編號，1 起算，不保證有效）。"""
+
+    text: str
+    tone: str
+    voice: int
+
+
+def direct_reading(
+    llm: Provider,
+    card: "Card",
+    before: Sequence[Message],
+    reply: Message,
+    lines: Sequence[tuple[str, str]],
+    voices: Sequence[str],
+) -> list[Performance]:
+    """把對白 lines（角色、中文）寫成日文配音稿，一句對一句。
+
+    少了哪一句、或沒有翻成日文時丟 ValueError。日文不經過簡轉繁，漢字要維持日文的寫法。
+    """
+    prompt = READING_PROMPT.format(
+        card=card.render(),
+        before=transcript(before) or "（無）",
+        reply=reply.text,
+        voices="\n".join(f"{i}. {v}" for i, v in enumerate(voices, 1)),
+        lines="\n".join(f"{i}. {name}：{' '.join(text.split())}" for i, (name, text) in enumerate(lines, 1)),
+    )
+    made = llm.structured(READING_SYSTEM, prompt, READING_SCHEMA)
+    try:
+        # 照陣列的順序對：模型常把 number 填成角色的編號，或不從 1 開始，句子本身的順序是對的
+        performed = [Performance(line["text"].strip(), line["tone"].strip(), line["voice"]) for line in made["lines"]]
+    except (KeyError, TypeError, AttributeError) as e:
+        raise ValueError(f"配音稿的格式不對：{e!r}") from None
+    if len(performed) != len(lines):
+        raise ValueError(f"配音稿的句數不對：要 {len(lines)} 句，拿到 {len(performed)} 句")
+    if not all(re.search(r"\w", text) for text in (p.text for p in performed)):
+        raise ValueError("配音稿有空的對白")
+    said = "".join(p.text for p in performed)
+    # 「大丈夫」這種短句本來就可能沒有假名
+    if len(said) > 8 and not _KANA.search(said):
+        raise ValueError("對白沒有翻成日文")
+    return performed
 
 
 def extract_facts(

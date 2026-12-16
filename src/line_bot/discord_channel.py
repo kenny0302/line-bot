@@ -1,12 +1,14 @@
 """Discord 串接：每個頻道（或討論串）是一個故事空間；NPC 透過 webhook 以各自的名字與頭像發言。"""
 
 import asyncio
+import io
 import logging
 
 import discord
 from discord import app_commands
 
 from .bot import Bot, Player, menu
+from .media import Media
 from .session import ChannelSession
 from .story import Beat
 
@@ -211,6 +213,9 @@ class DiscordChannel:
                     **kwargs,
                 )
             )
+
+    async def send_media(self, channel, media: Media, sent: list) -> None:
+        sent.append(await channel.send(file=discord.File(io.BytesIO(media.data), media.filename)))
 
     async def _webhook(self, channel) -> discord.Webhook | None:
         parent = channel.parent if isinstance(channel, discord.Thread) else channel

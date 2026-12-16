@@ -12,6 +12,8 @@ from .bot import Bot
 from .chronicle import Chronicler
 from .config import Settings
 from .content import Library
+from .llm import Provider
+from .media import Studio
 from .memory import LongTermMemory, NullMemory
 from .store import StoryStore
 from .window import ContextWindow
@@ -25,6 +27,20 @@ def build_memory(s: Settings) -> LongTermMemory:
     from .memory.long_term import Mem0Memory
 
     return Mem0Memory(s.data_dir)
+
+
+def build_studio(s: Settings, provider: Provider) -> Studio | None:
+    if not (s.image_model or s.sound_model):
+        return None
+    return Studio(
+        s.llm_base_url,
+        s.llm_api_key,
+        # 寫一小段畫面描述，不需要主對話的思考強度
+        provider.for_background(None),
+        image_model=s.image_model,
+        sound_model=s.sound_model,
+        narrator_voice=s.sound_voice,
+    )
 
 
 def create_app(settings: Settings | None = None, bot: Bot | None = None) -> FastAPI:
@@ -57,6 +73,7 @@ def create_app(settings: Settings | None = None, bot: Bot | None = None) -> Fast
             library=Library.load(s.content_dir, avatar_dir),
             public_url=s.public_url,
             avatar_dir=avatar_dir,
+            studio=build_studio(s, provider),
         )
         chronicler.catch_up()
     @asynccontextmanager

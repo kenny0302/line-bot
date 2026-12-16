@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from .bot import Bot, Kind, Player, Reply
+from .media import Media
 from .story import Beat
 from .turn import Turn
 
@@ -29,6 +30,10 @@ class Platform[Place](Protocol):
 
     async def send(self, place: Place, beats: list[Beat], sent: list[Any] | None = None) -> None:
         """依序送出；每送出一則就把之後可以交給 delete 的訊息參照加進 sent，中途失敗時已送出的也在裡面。"""
+        ...
+
+    async def send_media(self, place: Place, media: Media, sent: list[Any]) -> None:
+        """送出圖片或語音，並把訊息參照加進 sent；送不出去就丟例外。"""
         ...
 
     async def delete(self, place: Place, sent: list[Any]) -> None:
@@ -107,7 +112,7 @@ class ChannelSession[Place]:
                     self._drop(shown)
                     await self._withdraw_turn(place, reply.turn)
                     await self.platform.send(place, reply.beats)
-                case Kind.STORY | Kind.RETRY:
+                case Kind.STORY | Kind.RETRY | Kind.MEDIA:
                     await self._finish(place, shown, reply)
         except Exception:
             log.exception("%s handle failed", self.platform.name)
@@ -129,11 +134,13 @@ class ChannelSession[Place]:
     async def _finish(self, place: Place, shown: _Shown, reply: Reply) -> None:
         """這輪已經存檔：送出剩下的段落。送到一半失敗時，畫面上的也算這一輪的，下次 /retry、/undo 會一起收回。"""
         replaced = [s for s in self._same_turn(shown.turn) if s is not shown] if reply.kind is Kind.RETRY else []
-        if reply.kind is Kind.RETRY:
-            # 這則訊息是「/retry」，不是玩家在故事裡說的話
+        if reply.kind is not Kind.STORY:
+            # 這則訊息是「/retry」這類指令，不是玩家在故事裡說的話
             shown.said = None
         try:
             await self.platform.send(place, reply.beats, shown.reply)
+            if reply.media:
+                await self._send_media(place, reply.media, shown.reply)
         finally:
             # 還在送的時候就被收回了：之後才送出的也要收回
             if shown.withdrawn:
@@ -144,6 +151,14 @@ class ChannelSession[Place]:
         for old in replaced:
             refs, old.reply = old.reply, []
             await self.platform.delete(place, refs)
+
+    async def _send_media(self, place: Place, media: Media, sent: list[Any]) -> None:
+        try:
+            await self.platform.send_media(place, media, sent)
+        except Exception:
+            log.exception("%s send %s failed", self.platform.name, media.filename)
+            text = f"（{media.kind.value}做好了，但是傳不出去：請確認 bot 在這裡有傳送檔案的權限）"
+            await self.platform.send(place, [Beat(None, text)], sent)
 
     def _same_turn(self, turn: Turn) -> list[_Shown]:
         return [s for s in self._shown if s.turn is turn or (turn.id is not None and s.turn.id == turn.id)]

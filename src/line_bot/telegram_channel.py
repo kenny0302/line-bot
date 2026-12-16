@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import httpx
 
 from .bot import Bot, Player, menu
+from .media import Media, MediaKind
 from .session import ChannelSession
 from .story import Beat
 
@@ -52,11 +53,12 @@ class TelegramAPI:
             transport=transport,
         )
 
-    async def call(self, method: str, **params):
+    async def call(self, method: str, files: dict | None = None, **params):
+        """files 是要上傳的檔案：參數名稱 →（檔名, 內容）。"""
         body = {k: v for k, v in params.items() if v is not None}
         for attempt in range(MAX_FLOOD_RETRIES + 1):
             try:
-                response = await self._client.post(method, json=body)
+                response = await self._client.post(method, **({"data": body, "files": files} if files else {"json": body}))
                 data = response.json()
             except (httpx.HTTPError, ValueError) as e:
                 # 例外訊息可能帶有含 token 的網址，只留類別名稱
@@ -272,6 +274,15 @@ class TelegramChannel:
                 if sent is not None and message_id is not None:
                     sent.append(message_id)
 
+    async def send_media(self, target: Target, media: Media, sent: list[int]) -> None:
+        method, field = {
+            MediaKind.IMAGE: ("sendPhoto", "photo"),
+            MediaKind.SOUND: ("sendVoice", "voice"),
+        }[media.kind]
+        message_id = await self._post(target, {"files": {field: (media.filename, media.data)}}, method)
+        if message_id is not None:
+            sent.append(message_id)
+
     async def delete(self, target: Target, ids: list[int]) -> None:
         """收回訊息。Telegram 只允許刪 48 小時內的訊息，群組裡玩家的訊息還要 bot 是管理員；刪不掉不影響後續。"""
         for i in range(0, len(ids), DELETE_BATCH):
@@ -280,7 +291,7 @@ class TelegramChannel:
             except TelegramError as e:
                 log.warning("telegram retract failed: %s", e)
 
-    async def _post(self, target: Target, part: dict) -> int | None:
+    async def _post(self, target: Target, part: dict, method: str = "sendMessage") -> int | None:
         interval = self.private_interval if target.private else self.group_interval
         # 同一個聊天依序送出，並隔開間隔，避免撞到 Telegram 的限速
         async with self._send_locks[target.chat]:
@@ -288,7 +299,7 @@ class TelegramChannel:
             if wait > 0:
                 await _sleep(wait)
             try:
-                sent = await self.api.call("sendMessage", **target.params(), **part)
+                sent = await self.api.call(method, **target.params(), **part)
             finally:
                 self._next_send[target.chat] = _now() + interval
         return (sent or {}).get("message_id")

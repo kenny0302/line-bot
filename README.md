@@ -17,6 +17,7 @@ Discord / Telegram 沈浸式小說 bot。AI 擔任導演與旁白、同時扮演
 | `/restart` | 目前的故事用同一份設定從頭開始，並刪除舊的對話、前情提要與長期記憶。會先顯示確認說明，輸入 `/restart 確定` 才執行。想保留舊進度就改用 `/play`／`/new` 另開一個 |
 | `/retry` | 對上一段回覆不滿意時重新生成：玩家那句不變，新回覆成功才取代舊的。新回覆送完後會收回舊的那幾則訊息（bot 沒重啟過；Telegram 限 48 小時內），中斷時則收回送到一半的新段落、保留舊的 |
 | `/undo` | 收回你剛才那句話和它的回覆，故事回到那句話之前；可以連續往回收，直到開場白或已經整理進前情提要的對話。還在生成時直接中斷，不記錄。在 Discord 直接刪除自己最後那則訊息，效果相同（Telegram 不會通知 bot，只能用指令）。bot 的訊息一定收回（bot 沒重啟過；Telegram 限 48 小時內）；你的那則訊息，Discord 要有 Manage Messages 權限、私訊裡只能自己刪，Telegram 群組要 bot 是管理員 |
+| `/image`、`/sound` | 把上一段回覆畫成圖片 / 唸出來（見「圖片與語音」）。那一輪之後被 `/undo` 或 `/retry` 時，圖片與語音一起收回 |
 | `/recap` | 前情提要 |
 | `/memory` | 這個故事記住的事 |
 | `/stories`、`/switch 編號` | 列出 / 切換故事 |
@@ -34,7 +35,7 @@ Discord / Telegram 沈浸式小說 bot。AI 擔任導演與旁白、同時扮演
 - 斜線指令以伺服器為單位同步，bot 加入伺服器後立即可用。
 - Developer Portal 需開啟 **Message Content Intent**（沒開時每 60 秒重試，開了自動連上）。
 - 限制使用者：預設任何能私訊 bot、或把 bot 邀進自己伺服器的人都能用（花的是你的 LLM 額度）。設 `DISCORD_ALLOWED_USERS`（使用者 ID：在設定開啟開發者模式，再對使用者按右鍵複製）或 `DISCORD_ALLOWED_GUILDS`（伺服器 ID），逗號分隔，之後只有名單內的使用者、或名單內伺服器裡的人能用；私訊只看使用者名單。名單外的人私訊會收到拒絕訊息與自己的 ID，在伺服器裡則不回應。兩個都留空表示不限制。另外建議在 Developer Portal → Bot 關閉 **Public Bot**，別人就無法邀請這個 bot。
-- 邀請權限：View Channels、Send Messages、Send Messages in Threads、Embed Links、Read Message History、Manage Webhooks、Manage Messages（`/undo` 收回玩家的訊息用）（`permissions=275414871040`，scope `bot applications.commands`）。
+- 邀請權限：View Channels、Send Messages、Send Messages in Threads、Embed Links、Read Message History、Manage Webhooks、Manage Messages（`/undo` 收回玩家的訊息用）、Attach Files（`/image`、`/sound` 用）（`permissions=275414903808`，scope `bot applications.commands`）。
 
 ## Telegram
 
@@ -110,6 +111,15 @@ uv run line-bot            # 讀 .env，連上 Discord / Telegram，HTTP 聽 POR
 模型寫出的簡體字會自動轉成繁體，陣容與玩家的名字維持原本的寫法。
 
 主對話、記憶抽取、前情提要走同一家服務商（避免另一家的內容政策擋掉對話紀錄）；記憶抽取可用 `MEMORY_LLM_MODEL` 改用較便宜的模型。
+
+## 圖片與語音
+
+`/image`、`/sound` 使用 OpenRouter 的繪圖與語音模型，和主對話共用 `LLM_BASE_URL`、`LLM_API_KEY`，所以主對話也要用 OpenRouter。各自設了模型才開啟：
+
+- `IMAGE_MODEL`：先由主對話的模型把那段劇情寫成英文畫面描述（會參考角色外貌），再交給繪圖模型。畫面固定是適合所有年齡的內容。OpenRouter 的繪圖模型都要付費，每次 `/image` 收一張的錢。
+- `SOUND_MODEL`：只支援 Fish Audio 的模型（`fish-audio/…`）。旁白用中文唸敘述與動作；對白由主對話的模型翻成日文，並依角色性格與當下情境決定每句的語氣，再用各角色自己的聲音唸。聊天室裡的文字不變。角色第一次開口時從 `media.py` 的 `VOICES`（3 女 4 男，日文聲音）選定聲音，存在故事的設定裡，之後固定不變。`SOUND_VOICE` 是旁白的聲音，留空用 Fish 官方的雨薇（台灣口音女聲）。每次 `/sound` 用一次主對話的模型與一次語音模型；`:free` 的模型共用每天的次數。
+
+這兩個功能會把劇情內容傳給該模型的廠商，和主對話的廠商不同。
 
 ## 部署到雲端 VM
 

@@ -17,8 +17,9 @@ from .card import Card
 from .chronicle import Chronicler
 from .content import Library
 from .llm import Message, Provider, Refused
+from .media import Media, MediaError, Studio
 from .memory import LongTermMemory
-from .store import StoryStore
+from .store import Story, StoryStore
 from .story import Beat
 from .turn import Cancelled, Turn
 from .window import ContextWindow
@@ -30,6 +31,7 @@ NO_STORY = "還沒有進行中的故事。用 /list 挑選劇本，或用「/new
 
 NO_RETRY = "沒有可以重新生成的回覆：要先有一輪對話（開場白不能重新生成）"
 NO_UNDO = "沒有可以收回的對話：開場白、以及已經整理進前情提要的對話不能收回"
+NO_REPLY = "還沒有可以做成圖片或語音的回覆"
 # /restart 會刪資料，要明確輸入其中一個字才執行
 RESTART_WORDS = ("確定", "confirm", "yes")
 
@@ -65,6 +67,7 @@ class Kind(Enum):
     NOTICE = "notice"  # 指令回覆或開場白，不會被 /retry 取代
     FAILED = "failed"  # 這輪沒有完成（中斷、拒絕、錯誤），故事沒有改變；串流中已送出的段落不算數
     CANCELLED = "cancelled"  # 這輪在完成前被玩家收回，故事沒有改變；玩家那句和已送出的段落都收回
+    MEDIA = "media"  # 最後一段回覆的圖片或語音；屬於 turn 那一輪，那一輪被收回或取代時一起收回
     UNDONE = "undone"  # 收回了 turn 那一輪：玩家那句和它的回覆都收回
 
 
@@ -72,8 +75,9 @@ class Kind(Enum):
 class Reply:
     beats: list[Beat]
     kind: Kind = Kind.NOTICE
-    # story、retry、undone 是哪一輪；failed 時有值表示之後可以用 /undo 收回玩家那句
+    # story、retry、media、undone 是哪一輪；failed 時有值表示之後可以用 /undo 收回玩家那句
     turn: Turn | None = None
+    media: Media | None = None
 
 
 def notice(text: str) -> Reply:
@@ -147,6 +151,7 @@ class Bot:
         library: Library | None = None,
         public_url: str = "",
         avatar_dir: Path | None = None,
+        studio: Studio | None = None,
     ):
         self.llm = llm
         self.stories = stories
@@ -157,6 +162,8 @@ class Bot:
         self.public_url = public_url.rstrip("/")
         self.avatar_dir = avatar_dir
         self.window = window
+        # 做圖片與語音；None 表示沒有開啟
+        self.studio = studio
         self._locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
         # 每個聊天空間等待中與生成中的各輪（舊到新），以及最近一句沒有得到回覆的話
         self._open: defaultdict[str, list[Turn]] = defaultdict(list)
@@ -455,6 +462,46 @@ class Bot:
             self.chronicler.turn_undone(chat_id, s.id, user_id)
         return Reply([sys("（已收回上一輪，故事回到那句話之前）")], Kind.UNDONE, Turn(user_id))
 
+    def depict(
+        self, chat_id: str, make: Callable[[Story, list[Message]], Media], turn: Turn | None = None
+    ) -> Reply:
+        """把最後一段回覆做成圖片或語音（make 是 _picture 或 _reading）。對話不會改變。"""
+        turn = turn or Turn()
+        if not self.studio:
+            return notice("這個 bot 沒有開啟圖片與語音功能（IMAGE_MODEL、SOUND_MODEL 沒有設定）")
+        # 還在生成的那一輪寫完才知道最後一段是什麼；做圖要幾十秒，期間不佔著鎖，故事可以繼續
+        with self._locks[chat_id]:
+            s, rows = self.stories.active_with_recent(chat_id)
+        if not s:
+            return notice(NO_STORY)
+        if not rows or rows[-1][1].role != "assistant":
+            return notice(NO_REPLY)
+        reply_id, reply = rows[-1]
+        try:
+            media = make(s, [m for _, m in rows])
+        except MediaError as e:
+            return notice(f"（{e}）")
+        with self._locks[chat_id]:
+            # 做的期間那段回覆被 /undo 或 /retry 換掉了
+            stale = self.stories.before(s.id, reply_id + 1, 1) != [reply]
+            if not turn.settle() or stale:
+                return Reply([], Kind.CANCELLED)
+            if last := last_turn(rows):
+                turn.id = last[0][0]
+        return Reply([], Kind.MEDIA, turn, media)
+
+    def _picture(self, s: Story, recent: list[Message]) -> Media:
+        return self.studio.picture(s.card, recent)
+
+    def _reading(self, s: Story, recent: list[Message]) -> Media:
+        media, casting = self.studio.reading(s.card, recent)
+        if casting:
+            # 製作期間設定可能被 /addnpc、/avatar 改過：補在最新的設定上
+            with self._locks[s.chat_id]:
+                if latest := self.stories.get(s.id):
+                    self.stories.update_card(s.id, latest.card.with_voices(casting))
+        return media
+
     def _recall(self, s, queries: list[str]) -> tuple[list[str], list[str]]:
         """回傳（相關記憶、相關章節紀錄）；搜尋失敗就當作沒有，不擋對話。"""
         try:
@@ -547,6 +594,18 @@ COMMANDS: dict[str, Command] = {
             lambda b, r: b.undo(r.chat_id),
             "收回你剛才那句話和它的回覆；還在生成就中斷",
             "收回你剛才那句話和它的回覆，可以連續往回收；還在生成就直接中斷",
+        ),
+        Command(
+            "image",
+            lambda b, r: b.depict(r.chat_id, b._picture, r.turn),
+            "把上一段回覆畫成圖片",
+            "把上一段回覆畫成圖片",
+        ),
+        Command(
+            "sound",
+            lambda b, r: b.depict(r.chat_id, b._reading, r.turn),
+            "把上一段回覆唸出來（對白是日文）",
+            "把上一段回覆唸出來：旁白唸中文，角色用各自的聲音唸日文",
         ),
         # 選單裡沒有參數：點下去只會看到確認說明，要再輸入「/restart 確定」才會刪
         Command(

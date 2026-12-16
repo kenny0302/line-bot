@@ -46,6 +46,9 @@ class Settings:
     llm_thinking: str = DEFAULT_THINKING
     llm_max_parallel: int | None = None
     memory_delay: float = 0
+    image_model: str | None = None
+    sound_model: str | None = None
+    sound_voice: str | None = None
     discord_token: str | None = None
     telegram_token: str | None = None
     telegram_allowed_users: frozenset[int] = frozenset()
@@ -62,7 +65,15 @@ class Settings:
         turns = int(os.getenv("CHAT_HISTORY_TURNS", "10"))
         if turns < 1:
             raise RuntimeError("CHAT_HISTORY_TURNS 必須為正整數")
+        image_model, sound_model = os.getenv("IMAGE_MODEL") or None, os.getenv("SOUND_MODEL") or None
+        if (image_model or sound_model) and "openrouter.ai" not in os.getenv("LLM_BASE_URL", ""):
+            raise RuntimeError("IMAGE_MODEL、SOUND_MODEL 只支援 OpenRouter：LLM_BASE_URL 要是 https://openrouter.ai/api/v1")
+        if sound_model and not sound_model.startswith("fish-audio/"):
+            raise RuntimeError("SOUND_MODEL 只支援 Fish Audio 的模型（fish-audio/ 開頭）：角色的聲音是它的")
         return cls(
+            image_model=image_model,
+            sound_model=sound_model,
+            sound_voice=os.getenv("SOUND_VOICE") or None,
             discord_token=discord_token,
             telegram_token=telegram_token,
             telegram_allowed_users=allowed,

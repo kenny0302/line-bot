@@ -82,6 +82,15 @@ class Card:
     def with_avatar(self, name: str, filename: str) -> Card:
         return replace(self, cast=tuple({**npc, "avatar": filename} if npc["name"] == name else npc for npc in self.cast))
 
+    def voices(self) -> dict[str, str]:
+        """角色名 → 朗讀用的聲音 ID；還沒選過的角色不在裡面。"""
+        return {npc["name"]: npc["voice"] for npc in self.cast if npc.get("voice")}
+
+    def with_voices(self, casting: dict[str, str]) -> Card:
+        """補上聲音；已經有聲音的角色不變。"""
+        cast = ({"voice": casting[npc["name"]], **npc} if npc["name"] in casting else npc for npc in self.cast)
+        return replace(self, cast=tuple(cast))
+
     def opening_beats(self) -> list[Beat]:
         return parse_script(self.opening_scene, self.names())
 
