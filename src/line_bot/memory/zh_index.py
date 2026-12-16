@@ -10,8 +10,8 @@ log = logging.getLogger(__name__)
 # Dockerfile 會把同一個模型打包進 image，兩邊要一起改
 EMBED_MODEL = "BAAI/bge-small-zh-v1.5"
 _PREFIX = "line_bot"
-# 換模型、或改 to_simplified / keywords 的結果時要換名字，啟動時才會用新方式重建索引
-COLLECTION = f"{_PREFIX}-bge-small-zh-v1.5-bigram"
+# 名字不同時，啟動會用新方式重建索引；最後一段代表 keywords 的切法
+COLLECTION = f"{_PREFIX}-{EMBED_MODEL.split('/')[-1]}-bigram"
 
 _RUNS = re.compile(r"[㐀-鿿]+|[^\W_㐀-鿿]+")
 _PAGE = 100

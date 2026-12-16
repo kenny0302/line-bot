@@ -1,3 +1,5 @@
+"""一輪結束後的背景整理：長期記憶、前情提要、章節紀錄。"""
+
 import logging
 import threading
 from collections.abc import Callable

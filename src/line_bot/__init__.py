@@ -1,3 +1,5 @@
+"""進入點：讀 .env，啟動 HTTP 服務。"""
+
 def main() -> None:
     import os
 

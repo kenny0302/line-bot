@@ -194,6 +194,16 @@ def test_rebuild_leaves_the_entity_index_alone(open_memory):
     assert set(names(open_memory())) == {zh_index.COLLECTION, entities}
 
 
+def test_index_name_changes_with_the_way_text_is_indexed():
+    """既有記憶只在索引名稱改變時重建；切法變了卻沒換名字，舊記憶會用舊的詞，關鍵字搜不到。"""
+    model = zh_index.EMBED_MODEL.split("/")[-1]
+    assert zh_index.COLLECTION.startswith(f"line_bot-{model}-")
+    indexed = (zh_index.COLLECTION.removeprefix(f"line_bot-{model}-"), zh_index.keywords("阿嶽在臺北車站，Boss 等 3 號劍"))
+    assert indexed == ("bigram", "阿岳 岳在 在台 台北 北车 车站 boss 等 3 号剑"), (
+        "切法改了：把 zh_index.COLLECTION 的最後一段換成新名字，再更新這裡的兩個值"
+    )
+
+
 def test_image_bundles_the_model_in_use():
     dockerfile = (Path(__file__).parent.parent / "Dockerfile").read_text()
     assert f"ARG EMBED_MODEL={zh_index.EMBED_MODEL}\n" in dockerfile

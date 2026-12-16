@@ -1,3 +1,5 @@
+"""組裝所有 module；FastAPI 提供 GET /avatars 與 /healthz，lifespan 連上已設定 token 的平台。"""
+
 import asyncio
 import logging
 from contextlib import asynccontextmanager

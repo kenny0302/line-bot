@@ -1,3 +1,5 @@
+"""環境變數。"""
+
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -64,7 +66,7 @@ class Settings:
             discord_token=discord_token,
             telegram_token=telegram_token,
             telegram_allowed_users=allowed,
-            discord_allowed_users=parse_ids("DISCORD_ALLOWED_USERS", "Discord 使用者 ID，可用 /me 查"),
+            discord_allowed_users=parse_ids("DISCORD_ALLOWED_USERS", "Discord 使用者 ID，開啟開發者模式後對使用者按右鍵複製"),
             discord_allowed_guilds=parse_ids("DISCORD_ALLOWED_GUILDS", "Discord 伺服器 ID"),
             llm_provider=os.getenv("LLM_PROVIDER", "claude"),
             llm_model=os.getenv("LLM_MODEL") or None,

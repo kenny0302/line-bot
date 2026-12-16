@@ -30,11 +30,20 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "pytest>=9.1.1",
+    "pytest-timeout>=2.4.0",
     "ruff>=0.17.7",
 ]
+
+[tool.pytest.ini_options]
+# 卡住的測試要失敗，不能讓檢查停在那裡
+timeout = 60
 
 [tool.ruff]
 target-version = "py312"
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "I", "UP", "B"]
+# D100、D104：每個 module 開頭說明自己的用途，文件就不用另外維護一份對照表
+select = ["E4", "E7", "E9", "F", "I", "UP", "B", "D100", "D104"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["D100"]

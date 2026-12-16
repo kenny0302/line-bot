@@ -1,3 +1,5 @@
+"""指令與對話流程：一則玩家訊息進來，回傳 Reply；串流時邊生成邊拆段送出。"""
+
 import hashlib
 import logging
 import threading

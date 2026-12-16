@@ -1,4 +1,4 @@
-"""結構規則：哪些 StoryStore 方法只能由哪個 module 呼叫。違反時的訊息說明該改用什麼。"""
+"""結構規則：哪些方法只能由哪個 module 呼叫。違反時的訊息說明該改用什麼。"""
 
 import ast
 from pathlib import Path
@@ -19,6 +19,30 @@ def calls(path: Path):
     for node in ast.walk(ast.parse(path.read_text(), str(path))):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             yield node.func.attr, node.lineno
+
+
+def test_model_output_is_converted_where_the_names_are_known():
+    """Provider 回傳原文，直接拿去用會漏掉簡轉繁。story.py 的函式與 Bot._generate 會帶著名字轉換。"""
+
+    def scan(node: ast.AST, function: str | None = None):
+        if isinstance(node, ast.FunctionDef):
+            function = node.name
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            receiver = node.func.value
+            bots_own = isinstance(receiver, ast.Name) and receiver.id in ("self", "b")
+            if node.func.attr in ("chat", "stream", "structured") and not bots_own:
+                yield function, node.func.attr, node.lineno
+        for child in ast.iter_child_nodes(node):
+            yield from scan(child, function)
+
+    violations = [
+        f"{path.relative_to(SRC.parent)}:{line} 直接呼叫模型的 {name}：寫成 story.py 的函式，用 to_traditional 轉換後再回傳"
+        for path in SRC.rglob("*.py")
+        if path.parent.name != "llm" and path.name != "story.py"
+        for function, name, line in scan(ast.parse(path.read_text(), str(path)))
+        if (path.name, function) != ("bot.py", "_generate")
+    ]
+    assert not violations, "\n".join(violations)
 
 
 def test_store_methods_are_called_only_by_their_owner():

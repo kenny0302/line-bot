@@ -52,6 +52,7 @@ class Story:
     title: str
     card: Card
     summary: str
+    # 已併入前情提要的最後一則訊息 id
     summarized_upto: int
     # 已整理進長期記憶的最後一則訊息 id
     memorized_upto: int = 0

@@ -21,7 +21,7 @@ Discord / Telegram 沈浸式小說 bot。AI 擔任導演與旁白、同時扮演
 | `/stories`、`/switch 編號` | 列出 / 切換故事 |
 | `/avatar 角色 圖片` | 替目前故事的角色換頭像（也可傳圖並打 `/avatar 角色名`；僅 Discord） |
 | `/name 名字` | 你在這個頻道故事裡的名字（預設是平台上的顯示名稱；`/name 重設` 改回） |
-| `/me` | 你在該平台的名稱與 ID |
+| `/me` | 你在該平台的名稱與 ID（僅 Telegram；Discord 的 `/me` 是內建指令，不會傳到 bot） |
 | 其他文字 | 你在故事中的行動或對白；`@角色名 …` 對特定角色說話；`（OOC: …）` 場外對話 |
 
 ## Discord
@@ -32,7 +32,7 @@ Discord / Telegram 沈浸式小說 bot。AI 擔任導演與旁白、同時扮演
 - 玩家訊息會加上署名（`名字：內容`）再交給 AI 與存檔，NPC 能用名字稱呼玩家、在多人頻道分辨誰在說話；角色卡指定的稱呼方式優先。
 - 斜線指令以伺服器為單位同步，bot 加入伺服器後立即可用。
 - Developer Portal 需開啟 **Message Content Intent**（沒開時每 60 秒重試，開了自動連上）。
-- 限制使用者：預設任何能私訊 bot、或把 bot 邀進自己伺服器的人都能用（花的是你的 LLM 額度）。設 `DISCORD_ALLOWED_USERS`（使用者 ID）或 `DISCORD_ALLOWED_GUILDS`（伺服器 ID），逗號分隔，之後只有名單內的使用者、或名單內伺服器裡的人能用；私訊只看使用者名單。名單外的人私訊會收到拒絕訊息與自己的 ID，在伺服器裡則不回應。兩個都留空表示不限制。另外建議在 Developer Portal → Bot 關閉 **Public Bot**，別人就無法邀請這個 bot。
+- 限制使用者：預設任何能私訊 bot、或把 bot 邀進自己伺服器的人都能用（花的是你的 LLM 額度）。設 `DISCORD_ALLOWED_USERS`（使用者 ID：在設定開啟開發者模式，再對使用者按右鍵複製）或 `DISCORD_ALLOWED_GUILDS`（伺服器 ID），逗號分隔，之後只有名單內的使用者、或名單內伺服器裡的人能用；私訊只看使用者名單。名單外的人私訊會收到拒絕訊息與自己的 ID，在伺服器裡則不回應。兩個都留空表示不限制。另外建議在 Developer Portal → Bot 關閉 **Public Bot**，別人就無法邀請這個 bot。
 - 邀請權限：View Channels、Send Messages、Send Messages in Threads、Embed Links、Read Message History、Manage Webhooks（`permissions=275414862848`，scope `bot applications.commands`）。
 
 ## Telegram
@@ -78,7 +78,7 @@ messages: 尚未摘要的近期原文 ... + [相關章節紀錄 + 相關記憶 +
 
 - 前情提要只有 1200 字、每次都重壓，越舊的細節越模糊；章節紀錄補的就是這一塊。還沒摘要過的故事沒有章節紀錄。
 - 用「玩家這句話」和「上一段回覆的結尾」各搜一次，依名次輪流合併，短句也找得到相關的事；`/continue` 用上一段回覆的結尾去找。
-- 檢索針對中文調整（`memory/zh_index.py`）：embedding 用 `BAAI/bge-small-zh-v1.5`（一次讀 512 tokens，放得下整則章節紀錄），關鍵字以相鄰兩字為一組比對。換模型或改斷詞時要一起換 `COLLECTION` 名稱，啟動時會自動重建索引並刪除舊索引，升級前請先備份。
+- 檢索針對中文調整（`memory/zh_index.py`）：embedding 用 `BAAI/bge-small-zh-v1.5`（一次讀 512 tokens，放得下整則章節紀錄），關鍵字以相鄰兩字為一組比對。換模型或改斷詞後，啟動時會自動重建索引並刪除舊索引。
 - 相關記憶與章節紀錄附在最新訊息而非 system，前面的歷史保持不變，可吃 prompt cache。
 - mem0 以 `user_id=頻道`、`run_id=故事` 劃分，故事之間互不干擾。
 - 記憶抽取與摘要在單一背景 worker 依序執行；`MEMORY_DELAY_SECONDS>0` 時等頻道閒置才整理（服務商並行數少時避免搶名額）；對話快超出 context 時，前情提要不等閒置。
@@ -121,8 +121,10 @@ uv run line-bot            # 讀 .env，連上 Discord / Telegram，HTTP 聽 POR
 一台 t4g.small（arm64）EC2，Security Group 只開 80/443，管理一律走 SSM：instance role 掛 `AmazonSSMManagedInstanceCore`，再加一條只允許 `s3:PutObject` 到備份前綴的 inline policy。目標設定複製 `deploy/remote.env.example` 為 `deploy/remote.env` 填入（已 gitignore）；S3 bucket 建議設 lifecycle：`bundles/` 7 天、`env/` 1 天、`backups/` 90 天。
 
 ```sh
-./deploy/remote-deploy.sh      # 檢查工作目錄乾淨、跑 scripts/check.sh → 打包 → S3 → presigned URL → SSM 在機器上執行 install.sh
-./deploy/health.sh [分鐘]      # 部署後看容器狀態與最近的 bot log
+./deploy/remote-deploy.sh      # 檢查工作目錄乾淨、跑 scripts/check.sh → 備份 data/ → 打包 → S3 → presigned URL → SSM 在機器上執行 install.sh → health.sh
+./deploy/health.sh [分鐘]      # 容器狀態與最近的 bot log；bot 不健康時失敗
+./deploy/remote-backup.sh      # 立刻備份伺服器的 data/（bot 停幾秒）；remote-deploy.sh 會先跑，失敗就不部署
+./deploy/remote-run.sh '指令'  # 在伺服器執行指令；--python 檔案.py 則在 bot 容器裡執行
 ./deploy/push-env.sh           # 把本機 .env 更新到伺服器（S3 暫存 5 分鐘、寫入後即刪除）並重啟 bot
 aws ssm start-session --profile "$AWS_PROFILE" --region "$AWS_REGION" --target "$INSTANCE_ID"   # 互動登入
 ```
@@ -132,36 +134,11 @@ aws ssm start-session --profile "$AWS_PROFILE" --region "$AWS_REGION" --target "
 | 服務 | `bot`（Discord 連線 + FastAPI，只在 compose 內網）+ `caddy`（80/443，只轉發 `/avatars/*`、`/healthz`） |
 | 資料 | `/opt/line-bot/deploy/data`（SQLite + qdrant），容器以 uid 10001 執行 |
 | 模型 | embedding 模型在 build 時打包進 image，啟動不需下載 |
-| 備份 | `line-bot-backup.timer` 每天 04:00 JST 執行 `backup.sh`：`data/` 打包到 `/var/backups/line-bot`（保留 14 天）並上傳 `BACKUP_S3`（`deploy/remote.env`，bucket `backups/` 保留 90 天；會停 bot 數秒）。手動：`sudo systemctl start line-bot-backup` |
+| 備份 | `line-bot-backup.timer` 每天 04:00 JST 執行 `backup.sh`：`data/` 打包到 `/var/backups/line-bot`（保留 14 天）並上傳 `BACKUP_S3`（`deploy/remote.env`，bucket `backups/` 保留 90 天；會停 bot 數秒）。手動：`./deploy/remote-backup.sh` |
 | 日誌 | `cd /opt/line-bot/deploy && sudo docker compose logs -f bot` |
 
 bot 必須是單一 process（Discord 連線、qdrant 本機模式與 SQLite 鎖都在程序內），不要水平擴充。
 
 ## 結構
 
-```
-src/line_bot/
-  app.py               FastAPI：GET /avatars、GET /healthz；lifespan 啟動 Discord
-  session.py           平台無關的一輪處理：名單、串流、依回覆種類收回訊息
-  discord_channel.py   Discord 串接（webhook 扮演 NPC、斜線指令、/avatar）
-  telegram_channel.py  Telegram 串接（long polling、粗體名字標示 NPC、送訊節流）
-  bot.py               指令、對話流程、串流拆段
-  chronicle.py         每輪結束後的背景整理：長期記憶、前情提要、章節紀錄
-  card.py              故事設定（Card）：陣容、頭像、開場、給導演與玩家看的設定文字
-  window.py            context 視窗：每輪送哪些內容、舊對話何時併入前情提要
-  zh.py                簡繁轉換（含串流）
-  story.py             陣容 schema、劇本格式解析、導演 / 摘要 / 記憶抽取提示詞
-  store.py             SQLite：故事、角色卡、完整對話、前情提要
-  content.py           角色庫 / 劇本載入
-  avatars.py           頭像轉檔、自動圖案頭像
-  config.py            環境變數
-  llm/                 Provider 介面 + Claude / OpenAI 相容實作
-  memory/              長期劇情記憶的存取與檢索（mem0 + qdrant）
-content/               角色卡與劇本（YAML）
-deploy/                docker-compose、Caddyfile、install / bundle / backup / remote-deploy / push-env / health
-scripts/               check.sh（lint + 測試）、mutate.py（確認測試抓得到刻意改壞的程式）
-Dockerfile
-tests/
-```
-
-名詞定義見 [GLOSSARY.md](GLOSSARY.md)。
+每個 module 的用途寫在檔案開頭的 docstring。名詞定義見 [GLOSSARY.md](GLOSSARY.md)。
