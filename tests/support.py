@@ -9,6 +9,13 @@ from line_bot.memory import NullMemory
 from line_bot.window import ContextWindow
 
 
+class Streams:
+    """只寫了 chat 的模型替身用：stream 把整段一次給完。"""
+
+    def stream(self, system, history):
+        yield self.chat(system, history)
+
+
 class SerialExecutor:
     """在呼叫端的執行緒上依序執行，和正式環境的單一 worker 一樣：
     工作執行中又送進來的工作會排在後面，等目前的做完才跑。"""

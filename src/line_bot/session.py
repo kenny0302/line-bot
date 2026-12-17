@@ -6,6 +6,7 @@
 import asyncio
 import logging
 from collections import deque
+from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -14,6 +15,7 @@ from .bot import Bot, Kind, Player, Reply
 from .media import Media
 from .story import Beat
 from .turn import Turn
+from .turn_queue import TurnQueue
 
 log = logging.getLogger(__name__)
 
@@ -64,6 +66,7 @@ class ChannelSession[Place]:
         # 最近各輪的訊息，/retry 與 /undo 用來收回。只存在記憶體，重啟後就不收回舊訊息。
         # 同一輪 /retry 過會有好幾筆，turn.id 相同
         self._shown: deque[_Shown] = deque(maxlen=SHOWN_TURNS)
+        self._queue = TurnQueue()
 
     async def admit(self, place: Place, player: Player) -> bool:
         """所有入口都先過這裡。不在名單內時私訊回覆對方的 ID，方便本人加進名單；群組裡不出聲。"""
@@ -91,10 +94,11 @@ class ChannelSession[Place]:
             asyncio.run_coroutine_threadsafe(self.platform.send(place, beats, shown.reply), loop).result()
 
         try:
-            async with self.platform.typing(place):
-                reply = await loop.run_in_executor(
-                    None, lambda: self.bot.respond(text, cid, emit=emit, player=player, turn=shown.turn)
-                )
+            job = self.bot.receive(text, cid, emit, player, shown.turn)
+            # 先排好位置再顯示「正在輸入」：它要連網，快慢不一，後到的訊息會插隊
+            with self._queue.enter(cid, job.waits) as run:
+                async with self.platform.typing(place):
+                    reply = await run(job.run)
             match reply.kind:
                 case Kind.CANCELLED:
                     await self._withdraw(place, shown)
@@ -116,6 +120,14 @@ class ChannelSession[Place]:
                     await self._finish(place, shown, reply)
         except Exception:
             log.exception("%s handle failed", self.platform.name)
+            # 還沒輪到就失敗的話，不能讓 /undo 以為它還在等
+            shown.turn.cancel()
+
+    async def in_turn[D, T](self, place: Place, load: Callable[[], Awaitable[D]], work: Callable[[D], T]) -> T:
+        """先排好位置再 load（例如下載附圖），等這個聊天前面的話都做完才執行 work。"""
+        with self._queue.enter(self.platform.chat_id(place)) as run:
+            data = await load()
+            return await run(lambda _: work(data))
 
     async def said_deleted(self, place: Place, said: Any) -> None:
         """玩家在平台上刪掉自己的訊息：它是最近的一輪就一併收回，不是就不動。"""
@@ -125,7 +137,9 @@ class ChannelSession[Place]:
         shown.said = None
         cid = self.platform.chat_id(place)
         try:
-            reply = await asyncio.get_running_loop().run_in_executor(None, self.bot.undo, cid, shown.turn)
+            job = self.bot.withdraw(cid, shown.turn)
+            with self._queue.enter(cid, job.waits) as run:
+                reply = await run(job.run)
             if reply.kind is Kind.UNDONE:
                 await self._withdraw_turn(place, reply.turn)
         except Exception:

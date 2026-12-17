@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import threading
 
 import pytest
 from support import fail_on, make_bot
@@ -10,6 +11,7 @@ from line_bot.bot import Player
 from line_bot.card import Card
 from line_bot.session import ChannelSession
 from line_bot.store import StoryStore
+from line_bot.turn_queue import WORKERS
 
 CARD = Card.from_dict({
     "title": "王城", "world": "", "user_role": "", "cast": [{"name": "公主", "description": "傲嬌"}], "opening_scene": "",
@@ -26,7 +28,7 @@ class Screen:
         self.count = 0
 
     def chat_id(self, place):
-        return "c"
+        return place or "c"
 
     def is_private(self, place):
         return True
@@ -109,3 +111,128 @@ def test_notices_do_not_change_what_retry_takes_back(play):
     play("早安")
     help_text = play("/help")[-1]
     assert play("/retry") == [help_text, "2上", "2下"]
+
+
+# --- 排隊 ---
+
+KENNY = Player("1", "kenny")
+
+
+class Stuck(Numbered):
+    """每次生成都等到 go 之後才寫。"""
+
+    def __init__(self):
+        self.started, self.go = threading.Event(), threading.Event()
+
+    def stream(self, system, history):
+        self.started.set()
+        self.go.wait(5)
+        yield from super().stream(system, history)
+
+
+def crowded(tmp_path, llm):
+    bot = make_bot(llm, StoryStore(tmp_path / "s.db"))
+    bot.stories.start("c", CARD)
+    return bot, ChannelSession(bot, Screen())
+
+
+def test_a_long_queue_holds_up_neither_undo_nor_other_chats(tmp_path):
+    llm = Stuck()
+    bot, session = crowded(tmp_path, llm)
+
+    async def run():
+        queued = [asyncio.create_task(session.handle(None, f"第{i}句", KENNY)) for i in range(WORKERS + 8)]
+        while not llm.started.is_set():
+            await asyncio.sleep(0.01)
+        try:
+            await asyncio.wait_for(session.handle("別的聊天", "/help", KENNY), 2)
+            for _ in queued:
+                await asyncio.wait_for(session.handle(None, "/undo", KENNY), 2)
+            # 模型還沒寫半個字，全部都已經收回
+            await asyncio.wait_for(asyncio.gather(*queued), 2)
+        finally:
+            llm.go.set()
+
+    asyncio.run(run())
+    assert bot.stories.count_messages(bot.stories.active("c").id) == 0
+
+
+def test_what_can_and_cannot_be_done_while_a_reply_is_written(tmp_path):
+    llm = Stuck()
+    _, session = crowded(tmp_path, llm)
+    done = []
+
+    async def run():
+        writing = asyncio.create_task(session.handle(None, "早安", KENNY))
+        while not llm.started.is_set():
+            await asyncio.sleep(0.01)
+        try:
+            # 只是查看的指令不用等
+            for text in ("/help", "/whoami", "/cast", "/recap", "/name", "/play", "/switch", "/voice"):
+                await asyncio.wait_for(session.handle(None, text, KENNY), 2)
+            # 會改故事的要等
+            change = asyncio.create_task(session.in_turn(None, picture, done.append))
+            await asyncio.sleep(0.05)
+            assert not done and not writing.done()
+        finally:
+            llm.go.set()
+        await asyncio.gather(writing, change)
+
+    async def picture():
+        return "換圖"
+
+    asyncio.run(run())
+    assert done == ["換圖"]
+
+
+def test_new_name_signs_only_what_is_said_after_it(tmp_path):
+    llm = Stuck()
+    bot, session = crowded(tmp_path, llm)
+
+    async def run():
+        turns = [asyncio.create_task(session.handle(None, text, KENNY)) for text in ("一", "二", "/name 小明", "三")]
+        await asyncio.sleep(0.05)
+        llm.go.set()
+        await asyncio.gather(*turns)
+
+    asyncio.run(run())
+    said = [m.text for _, m in bot.stories.active_with_recent("c")[1] if m.role == "user"]
+    assert said == ["kenny：一", "kenny：二", "小明：三"]
+
+
+def test_messages_are_answered_in_the_order_they_arrived(tmp_path):
+    bot, session = crowded(tmp_path, Numbered())
+    delays = [0.03, 0.01, 0.02, 0]
+
+    @contextlib.asynccontextmanager
+    async def typing(place):
+        # 「正在輸入」要連網，快慢不一
+        await asyncio.sleep(delays.pop(0))
+        yield
+
+    session.platform.typing = typing
+
+    async def run():
+        await asyncio.gather(*(session.handle(None, text, KENNY) for text in "一二三四"))
+
+    asyncio.run(run())
+    said = [m.text for _, m in bot.stories.active_with_recent("c")[1] if m.role == "user"]
+    assert said == ["kenny：一", "kenny：二", "kenny：三", "kenny：四"]
+
+
+def test_message_that_never_got_its_turn_is_not_waited_for(tmp_path):
+    bot, session = crowded(tmp_path, Numbered())
+    asyncio.run(session.handle(None, "早安", KENNY))
+    works = session.platform.typing
+
+    def offline(place):
+        raise ConnectionError("typing failed")
+
+    session.platform.typing = offline
+    asyncio.run(session.handle(None, "走吧", KENNY))
+    session.platform.typing = works
+    # 收回的是上一輪，不是那句沒有處理到的話；後面的話也還輪得到
+    asyncio.run(session.handle(None, "/undo", KENNY))
+    assert bot.stories.active_with_recent("c")[1] == []
+    asyncio.run(session.handle(None, "再來", KENNY))
+    assert len(bot.stories.active_with_recent("c")[1]) == 2

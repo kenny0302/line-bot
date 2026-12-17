@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import threading
+from pathlib import Path
 
 import httpx
 import pytest
@@ -17,6 +18,7 @@ from test_telegram import KENNY as TELEGRAM_KENNY
 from test_telegram import PRIVATE
 from test_telegram import make as make_telegram
 
+from line_bot import avatars
 from line_bot.app import build_studio
 from line_bot.bot import NO_REPLY, NO_STORY, Kind, Player
 from line_bot.card import Card
@@ -618,6 +620,14 @@ def test_opening_can_be_depicted(room):
     assert room.say("/image") == ["/image", "圖片<開場>"]
 
 
+def test_picture_is_of_the_reply_before_it_even_when_that_one_is_still_waiting(room):
+    async def run():
+        await asyncio.gather(*(room.type(text) for text in ("早安", "走吧", "/image")))
+
+    asyncio.run(run())
+    assert "圖片<2上>" in room.screen.shown.values()
+
+
 def test_undo_takes_the_picture_back_with_the_turn(room):
     room.say("早安", "走吧", "/image")
     assert room.say("/undo") == ["早安", "1上", "1下", "/image", "/undo", "（已收回上一輪，故事回到那句話之前）"]
@@ -651,9 +661,14 @@ def while_making(room, then, command="/image"):
     return list(room.screen.shown.values())
 
 
-def test_story_goes_on_while_the_picture_is_made(room):
+@pytest.mark.parametrize("command, made", [("/image", "圖片"), ("/sound", "語音"), ("/video", "影片")])
+def test_story_goes_on_while_it_is_made(room, command, made):
     room.say("早安")
-    assert while_making(room, lambda: room.type("走吧")) == ["早安", "1上", "1下", "/image", "走吧", "2上", "2下", "圖片<1上>"]
+
+    async def go_on():
+        await asyncio.wait_for(room.type("走吧"), 2)
+
+    assert while_making(room, go_on, command) == ["早安", "1上", "1下", command, "走吧", "2上", "2下", f"{made}<1上>"]
 
 
 @pytest.mark.parametrize("command", ["/undo", "/retry"])
@@ -813,13 +828,35 @@ def test_uploaded_portrait_replaces_the_written_look(room):
     bot.stories.update_card(story.id, story.card.with_traits({"公主": {"look": "old", "portrait": "old.jpg"}}))
     assert bot.set_portrait("c", "公主", jpg((3000, 1500), kind="PNG")) == "已更新「公主」的立繪"
     card = bot.stories.active("c").card
-    assert card.looks() == {"公主": ""} and card.portraits()["公主"].startswith(f"story{story.id}-")
+    assert card.looks() == {"公主": ""} and card.portraits()["公主"] != "old.jpg"
     with Image.open(PORTRAITS / card.portraits()["公主"]) as im:
         assert (im.format, im.size) == ("JPEG", (1024, 512))
     assert "短邊" in bot.set_portrait("c", "公主", jpg((2000, 300)))
     assert "無法讀取" in bot.set_portrait("c", "公主", b"x")
     assert "沒有「路人」" in bot.set_portrait("c", "路人", jpg())
     assert bot.stories.active("c").card == card
+
+
+def test_uploading_again_repairs_a_picture_that_was_redrawn(tmp_path):
+    name = avatars.keep_portrait(jpg(color="red"), tmp_path)
+    original = (tmp_path / name).read_bytes()
+    # 檔案遺失後，Studio 用同一個檔名補畫了一張
+    avatars.portrait_jpg(jpg(color="blue"), tmp_path / name)
+    assert avatars.keep_portrait(jpg(color="red"), tmp_path) == name
+    assert (tmp_path / name).read_bytes() == original
+
+
+@pytest.mark.parametrize("keep", [avatars.keep_avatar, avatars.keep_portrait])
+def test_picture_that_fails_half_way_leaves_nothing_behind(tmp_path, monkeypatch, keep):
+    def full_disk(im, path, *args, **kw):
+        Path(path).write_bytes(b"half")
+        raise OSError("No space left on device")
+
+    image = jpg()
+    monkeypatch.setattr(Image.Image, "save", full_disk)
+    with pytest.raises(OSError):
+        keep(image, tmp_path / "kept")
+    assert list((tmp_path / "kept").iterdir()) == []
 
 
 def test_discord_portrait_command_takes_an_attached_image(tmp_path):
@@ -836,6 +873,30 @@ def test_discord_portrait_command_takes_an_attached_image(tmp_path):
     asyncio.run(dc.picture("portrait", ch, "公主", [Upload()], FakeUser()))
     assert list(dc.bot.stories.active("discord:42").card.portraits()) == ["公主"]
     assert {o.name for o in dc.tree.get_command("portrait").parameters} == {"name", "image"}
+
+
+def test_picture_goes_to_the_story_that_was_open_when_it_was_sent(tmp_path):
+    dc, ch = make_discord(tmp_path)
+    dc.bot.portrait_dir = tmp_path / "kept"
+    before = dc.bot.stories.start("discord:42", CARD)
+
+    class Upload:
+        content_type, size = "image/jpeg", 10
+
+        async def read(self):
+            await asyncio.sleep(0.05)
+            return jpg()
+
+    async def run():
+        upload = asyncio.create_task(dc.picture("portrait", ch, "公主", [Upload()], FakeUser()))
+        await asyncio.sleep(0.01)
+        # 圖還在下載時就換了故事
+        await dc.handle(ch, "/play s", FakeUser())
+        await upload
+
+    asyncio.run(run())
+    assert list(dc.bot.stories.get(before.id).card.portraits()) == ["公主"]
+    assert dc.bot.stories.active("discord:42").id != before.id
 
 
 # --- 設定 ---

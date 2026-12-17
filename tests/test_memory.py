@@ -122,7 +122,7 @@ def test_recall_does_not_wait_for_extraction(open_memory, tmp_path):
             finished.append(not other.is_alive())
             return super().structured(system, prompt, schema)
 
-    llm = SimpleNamespace(chat=lambda system, history: "[公主] 好")
+    llm = SimpleNamespace(stream=lambda system, history: iter(["[公主] 好"]))
     memory.add_chapter("c", 1, KEY)
     b = make_bot(llm, StoryStore(tmp_path / "s.db"), memory, extractor=Slow())
     b.stories.start("c", Card.from_dict({"title": "t", "cast": [{"name": "公主"}]}))

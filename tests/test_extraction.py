@@ -1,7 +1,7 @@
 """把對話抽成長期記憶的事實：送給模型的內容，以及各種失敗時對話會不會漏掉或卡住。"""
 
 import pytest
-from support import EchoFacts, make_bot
+from support import EchoFacts, Streams, make_bot
 
 from line_bot.card import Card
 from line_bot.llm import Refused
@@ -14,7 +14,7 @@ CARD = Card.from_dict({
 })
 
 
-class LLM:
+class LLM(Streams):
     def chat(self, system, history):
         return f"[公主] 回{history[-1].text[-1]}"
 

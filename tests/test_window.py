@@ -3,7 +3,7 @@
 import re
 
 import pytest
-from support import DeferredExecutor, ManualTimers, make_bot
+from support import DeferredExecutor, ManualTimers, Streams, make_bot
 
 from line_bot import story as st
 from line_bot.card import Card
@@ -102,7 +102,7 @@ def test_a_large_backlog_is_folded_in_requests_that_fit():
     assert 100 < done < len(backlog)
 
 
-class Recorder:
+class Recorder(Streams):
     """記下每次送出的內容；摘要把讀到的玩家句子編號抄進前情提要，才看得出哪一輪在裡面。"""
 
     def __init__(self, budget, reply=300):

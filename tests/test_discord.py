@@ -1,10 +1,11 @@
 import asyncio
 
+import pytest
 from support import fail_on
 from support import make_bot as build_bot
 
 from line_bot.content import Character, Scenario
-from line_bot.discord_channel import MAX_TEXT, DiscordChannel, split_beats
+from line_bot.discord_channel import MAX_TEXT, DiscordChannel
 from line_bot.memory import NullMemory
 from line_bot.store import StoryStore
 from line_bot.story import Beat
@@ -96,8 +97,23 @@ def make(tmp_path, **kw):
     return dc, ch
 
 
-def test_split_beats_respects_discord_limit():
-    assert [len(b.text) for b in split_beats([Beat("A", "x" * (MAX_TEXT + 5))])] == [MAX_TEXT, 5]
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("speaker", [None, "久遠", "長" * 3000])
+@pytest.mark.parametrize("length", [MAX_TEXT - 1, MAX_TEXT, MAX_TEXT * 2 + 500])
+def test_long_beats_are_split_without_losing_text(tmp_path, private, speaker, length):
+    dc, ch = make(tmp_path)
+    if private:
+        async def no_webhook(channel):
+            return None
+
+        dc._webhook = no_webhook
+    text = "".join(chr(0x4E00 + i) for i in range(length))
+    sent = []
+    asyncio.run(dc.send(ch, [Beat(speaker, text)], sent))
+    messages = [entry[3] for entry in ch.log]
+    head = f"**{speaker[:80]}**\n" if private and speaker else ""
+    assert all(len(m) <= MAX_TEXT and m.startswith(head) for m in messages)
+    assert "".join(m.removeprefix(head) for m in messages) == text and len(sent) == len(messages)
 
 
 def test_play_and_chat_stream_through_webhooks(tmp_path):
@@ -189,7 +205,7 @@ def test_identicons_and_custom_avatar(tmp_path):
     Image.new("RGB", (400, 300), "blue").save(buf, "JPEG")
     assert dc.bot.set_avatar("discord:42", "凜", buf.getvalue()) == "已更新「凜」的頭像"
     new = dc.bot.icons("discord:42")["凜"]
-    assert "/avatars/story" in new
+    assert new != icons["凜"]
     with Image.open(tmp_path / "avatars" / new.rsplit("/", 1)[1]) as im:
         assert im.size == (256, 256) and im.format == "PNG"
     assert "沒有「路人」" in dc.bot.set_avatar("discord:42", "路人", buf.getvalue())
@@ -220,7 +236,7 @@ def test_avatar_rejects_huge_dimensions_and_other_formats(tmp_path):
     assert "無法讀取" in dc.bot.set_avatar("discord:42", "凜", gif.getvalue())
 
     assert dc.bot.icons("discord:42")["凜"] == before
-    assert not list((tmp_path / "avatars").glob("story*.png"))
+    assert all(path.name.startswith("auto-") for path in (tmp_path / "avatars").iterdir())
 
 
 def test_identicon_is_deterministic(tmp_path):
@@ -308,8 +324,6 @@ def test_guild_allowlist_covers_its_members_only(tmp_path):
 
 
 def test_settings_parse_discord_allowlists(monkeypatch):
-    import pytest
-
     from line_bot.config import Settings
 
     for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_USERS", "DISCORD_ALLOWED_USERS", "DISCORD_ALLOWED_GUILDS"):

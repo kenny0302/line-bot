@@ -49,6 +49,18 @@ def test_model_output_is_converted_where_the_names_are_known():
     assert not violations, "\n".join(violations)
 
 
+def test_nothing_waits_on_the_threads_that_look_up_dns():
+    violations = [
+        f"{path.relative_to(SRC.parent)}:{node.lineno} 用了 asyncio 預設的執行緒，佔滿時連 DNS 都查不了：改用 ChannelSession.in_turn"
+        for path in SRC.rglob("*.py")
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), str(path)))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        if node.func.attr == "to_thread"
+        or (node.func.attr == "run_in_executor" and isinstance(node.args[0], ast.Constant) and node.args[0].value is None)
+    ]
+    assert not violations, "\n".join(violations)
+
+
 def test_store_methods_are_called_only_by_their_owner():
     violations = [
         f"{path.relative_to(SRC.parent)}:{line} 呼叫 {name}：{OWNED[name][1]}"

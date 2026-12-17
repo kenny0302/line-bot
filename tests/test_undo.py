@@ -17,11 +17,6 @@ from line_bot.store import StoryStore
 KENNY = Player("1", "kenny")
 
 
-class Talker(Numbered):
-    def chat(self, system, history):
-        return "".join(self.stream(system, history))
-
-
 class Hanging(Numbered):
     """第 hang 次生成送出第一段後就卡住，直到 release。"""
 
@@ -60,7 +55,7 @@ class SourcedMemory(NullMemory):
 
 
 def make(tmp_path, llm=None, **kw):
-    bot = make_bot(llm or Talker(), StoryStore(tmp_path / "s.db"), **kw)
+    bot = make_bot(llm or Numbered(), StoryStore(tmp_path / "s.db"), **kw)
     bot.stories.start("c", CARD)
     return bot
 
@@ -101,9 +96,9 @@ def test_the_model_no_longer_sees_an_undone_turn(tmp_path):
     seen = []
 
     class Recording(Numbered):
-        def chat(self, system, history):
+        def stream(self, system, history):
             seen.append([m.text for m in history])
-            return "[公主] 好"
+            yield "[公主] 好"
 
     llm = Recording()
     bot = make(tmp_path, llm)
@@ -315,6 +310,66 @@ def test_deleting_an_older_message_or_a_command_changes_nothing(table):
 
     asyncio.run(run())
     assert len(saved(table.bot)) == 4
+
+
+class Casting(Numbered):
+    """/addnpc 卡住，直到 release。"""
+
+    def __init__(self):
+        self.started, self.release = threading.Event(), threading.Event()
+
+    def structured(self, system, prompt, schema):
+        self.started.set()
+        self.release.wait(5)
+        return {"name": "宰相"}
+
+
+def after_casting(table, *then):
+    """早安 → /addnpc 做到一半時依序執行 then → 全部做完。"""
+    llm = table.bot.llm
+
+    async def run():
+        said = await table.say("早安")
+        tasks = [asyncio.create_task(table.say("/addnpc 宰相"))]
+        while not llm.started.is_set():
+            await asyncio.sleep(0.01)
+        for step in then:
+            tasks.append(asyncio.create_task(step(said)))
+            await asyncio.sleep(0.03)
+        llm.release.set()
+        await asyncio.gather(*tasks)
+
+    asyncio.run(run())
+    return saved(table.bot)
+
+
+def test_undo_that_has_to_wait_leaves_later_messages_alone(tmp_path):
+    table = Table(make(tmp_path, Casting()))
+    assert after_casting(table, lambda _: table.say("/undo"), lambda _: table.say("走吧")) == ["kenny：走吧", "[旁白] 2上\n[公主] 2下"]
+
+
+def test_message_deleted_after_a_later_one_was_sent_is_no_longer_the_last(tmp_path):
+    table = Table(make(tmp_path, Casting()))
+    assert len(after_casting(table, lambda _: table.say("走吧"), table.delete)) == 4
+
+
+@pytest.mark.parametrize("command", ["/retry", "/continue"])
+def test_undo_takes_back_a_waiting_command_before_the_reply_being_written(tmp_path, command):
+    llm = Hanging()
+    table = Table(make(tmp_path, llm))
+
+    async def run():
+        first = asyncio.create_task(table.say("早安"))
+        while not llm.stuck.is_set():
+            await asyncio.sleep(0.01)
+        waiting = asyncio.create_task(table.say(command))
+        await asyncio.sleep(0.03)
+        await table.say("/undo")
+        llm.release.set()
+        await asyncio.gather(first, waiting)
+
+    asyncio.run(run())
+    assert [text.split("：")[-1] for text in saved(table.bot)[::2]] == ["早安"] and command not in table.shown
 
 
 @pytest.mark.parametrize("by_deleting", [False, True])

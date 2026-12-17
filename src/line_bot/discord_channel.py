@@ -28,8 +28,10 @@ def player(user: discord.abc.User) -> Player:
     return Player(str(user.id), user.display_name)
 
 
-def split_beats(beats: list[Beat]) -> list[Beat]:
-    return [Beat(b.speaker, b.text[i : i + MAX_TEXT]) for b in beats for i in range(0, max(len(b.text), 1), MAX_TEXT)]
+def split_text(text: str, head: str = "") -> list[str]:
+    """拆成不超過上限的訊息，每則都以 head 開頭。"""
+    room = MAX_TEXT - len(head)
+    return [head + text[i : i + room] for i in range(0, max(len(text), 1), room)]
 
 
 class DiscordChannel:
@@ -197,8 +199,7 @@ class DiscordChannel:
         if images[0].size > 8 * 1024 * 1024:
             await channel.send("圖片太大，請小於 8MB")
             return
-        data = await images[0].read()
-        result = await asyncio.get_running_loop().run_in_executor(None, change, chat_id(channel), name, data)
+        result = await self.session.in_turn(channel, images[0].read, lambda data: change(chat_id(channel), name, data))
         await channel.send(result)
 
     async def send(self, channel, beats: list[Beat], sent: list | None = None) -> None:
@@ -207,26 +208,26 @@ class DiscordChannel:
             return
         sent = [] if sent is None else sent
         icons = self.bot.icons(chat_id(channel))
-        for beat in split_beats(beats):
-            if not beat.speaker:
-                sent.append(await channel.send(beat.text))
-                continue
-            webhook = await self._webhook(channel)
+        for beat in beats:
+            webhook = await self._webhook(channel) if beat.speaker else None
             if webhook is None:
                 # 私訊沒有 webhook：用粗體名字標示說話者
-                sent.append(await channel.send(f"**{beat.speaker}**\n{beat.text}"[:MAX_TEXT]))
+                head = f"**{beat.speaker[:MAX_NAME]}**\n" if beat.speaker else ""
+                for text in split_text(beat.text, head):
+                    sent.append(await channel.send(text))
                 continue
             kwargs = {"thread": channel} if isinstance(channel, discord.Thread) else {}
-            sent.append(
-                await webhook.send(
-                    beat.text,
-                    username=beat.speaker[:MAX_NAME],
-                    avatar_url=icons.get(beat.speaker),
-                    allowed_mentions=discord.AllowedMentions.none(),
-                    wait=True,
-                    **kwargs,
+            for text in split_text(beat.text):
+                sent.append(
+                    await webhook.send(
+                        text,
+                        username=beat.speaker[:MAX_NAME],
+                        avatar_url=icons.get(beat.speaker),
+                        allowed_mentions=discord.AllowedMentions.none(),
+                        wait=True,
+                        **kwargs,
+                    )
                 )
-            )
 
     async def send_media(self, channel, media: Media, sent: list) -> None:
         sent.append(await channel.send(file=discord.File(io.BytesIO(media.data), media.filename)))

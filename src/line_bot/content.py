@@ -1,13 +1,12 @@
 """作者撰寫的角色庫與劇本（content/characters/*.yaml、content/scenarios/*.yaml）。"""
 
 import logging
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
 
-from .avatars import portrait_jpg, square_png
+from .avatars import keep_avatar, keep_portrait
 from .card import Card
 
 log = logging.getLogger(__name__)
@@ -70,12 +69,6 @@ def _examples(v) -> list[str]:
     return [_text(x) for x in v] if isinstance(v, list) else [_text(v)]
 
 
-def _picture(src: Path, out: Path, convert: Callable[[Path, Path], str]) -> str:
-    if out.exists() and out.stat().st_mtime >= src.stat().st_mtime:
-        return out.name
-    return convert(src, out)
-
-
 def _yaml_files(d: Path) -> list[Path]:
     # 略過隱藏檔（例如 macOS 打包帶進來的 ._xxx.yaml）
     return sorted(p for p in d.glob("*.y*ml") if not p.name.startswith("."))
@@ -101,9 +94,9 @@ class Library:
                 cid = path.stem
                 avatar = portrait = ""
                 if raw.get("avatar"):
-                    avatar = _picture((path.parent / raw["avatar"]).resolve(), avatar_dir / f"{cid}.png", square_png)
+                    avatar = keep_avatar((path.parent / raw["avatar"]).resolve(), avatar_dir)
                 if raw.get("portrait"):
-                    portrait = _picture((path.parent / raw["portrait"]).resolve(), portrait_dir / f"{cid}.jpg", portrait_jpg)
+                    portrait = keep_portrait((path.parent / raw["portrait"]).resolve(), portrait_dir)
                 characters[cid] = Character(
                     id=cid,
                     name=_text(raw["name"]),

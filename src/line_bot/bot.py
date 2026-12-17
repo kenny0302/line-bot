@@ -1,6 +1,5 @@
 """指令與對話流程：一則玩家訊息進來，回傳 Reply；串流時邊生成邊拆段送出。"""
 
-import hashlib
 import logging
 import threading
 from collections import defaultdict
@@ -19,8 +18,8 @@ from .avatars import (
     ImageTooLarge,
     ImageTooSmall,
     identicon,
-    portrait_jpg,
-    square_png,
+    keep_avatar,
+    keep_portrait,
 )
 from .card import Card, Traits
 from .chronicle import Chronicler
@@ -33,7 +32,7 @@ from .store import Story, StoryStore
 from .story import Beat
 from .turn import Cancelled, Turn
 from .window import ContextWindow
-from .zh import to_traditional, traditional_stream
+from .zh import traditional_stream
 
 log = logging.getLogger(__name__)
 
@@ -99,13 +98,14 @@ def notice(text: str) -> Reply:
 
 @dataclass(frozen=True)
 class Request:
-    """一則指令：發生在哪個故事空間、指令後面的參數、誰說的、串流用的 emit、取消用的 turn。"""
+    """一則指令：發生在哪個故事空間、指令後面的參數、誰說的、串流用的 emit、取消用的 turn、提早讓出順序用的 leave。"""
 
     chat_id: str
     arg: str
     player: "Player | None" = None
     emit: Callable[[list[Beat]], None] | None = None
     turn: Turn | None = None
+    leave: Callable[[], None] = lambda: None
 
     @property
     def platform(self) -> str:
@@ -127,6 +127,24 @@ class Command:
     aliases: tuple[str, ...] = ()
     # 只在這些平台有效；None 表示全部。handler 為 None 的由平台自己處理（例如 Discord 的 /avatar 要附圖）
     platforms: frozenset[str] | None = None
+    # 只是查看、不會改故事的不用等前面的話做完
+    views: Callable[[Request], bool] = lambda r: False
+    # 一收到就先做、不能等待的事；有結果就直接回覆，不再排隊執行 handler
+    at_once: Callable[["Bot", Request], Reply | None] | None = None
+
+
+@dataclass(frozen=True)
+class Job:
+    """收到的一則訊息要做的事。waits 時要等這個聊天前面的話都做完才能執行 run。
+
+    run 的參數是 leave：呼叫後就不再佔著順序，後面的話可以開始做。
+    """
+
+    run: Callable[[Callable[[], None]], Reply]
+    waits: bool = True
+
+    def now(self) -> Reply:
+        return self.run(lambda: None)
 
 
 def memory_queries(text: str, recent: list[Message]) -> list[str]:
@@ -245,6 +263,7 @@ class Bot:
         self.studio = studio
         # 每天最多做幾段影片，所有聊天共用
         self.video_daily_limit = video_daily_limit
+        # 同一個故事同時只有一處在改。先後順序由呼叫端排好（TurnQueue），鎖不保證先到先得
         self._locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
         # 每個聊天空間等待中與生成中的各輪（舊到新），以及最近一句沒有得到回覆的話
         self._open: defaultdict[str, list[Turn]] = defaultdict(list)
@@ -259,15 +278,37 @@ class Bot:
         turn: Turn | None = None,
     ) -> Reply:
         """回傳尚未送出的段落；有 emit 時串流生成，每段寫好就先透過 emit 送出。給了 turn 就能在途中取消。"""
+        return self.receive(text, chat_id, emit, player, turn).now()
+
+    def receive(
+        self,
+        text: str,
+        chat_id: str,
+        emit: Callable[[list[Beat]], None] | None = None,
+        player: Player | None = None,
+        turn: Turn | None = None,
+    ) -> Job:
+        """同 respond，但分成兩步：訊息一到就依序呼叫這個（不會等待），輪到時再執行回傳的 Job。
+
+        從這時起這句話就能被 /undo 中斷；/undo 也在這裡就中斷還沒有結果的那一輪。
+        """
+        turn = turn or Turn()
         head, _, arg = text.partition(" ")
         cmd = ALIASES.get(head.lower())
         if cmd is None:
-            return self.chat(text, chat_id, emit, self.player_name(chat_id, player), turn)
+            self._expect(chat_id, turn)
+            return Job(lambda _: self.chat(text, chat_id, emit, self.player_name(chat_id, player), turn))
         req = Request(chat_id, arg.strip(), player, emit, turn)
-        if cmd.handler is None or (cmd.platforms and req.platform not in cmd.platforms):
+        handler = cmd.handler
+        if handler is None or (cmd.platforms and req.platform not in cmd.platforms):
             where = "、".join(PLATFORM_NAMES.get(p, p) for p in sorted(cmd.platforms or ()))
-            return notice(f"這個指令只在 {where} 有效")
-        return cmd.handler(self, req)
+            return Job(lambda _: notice(f"這個指令只在 {where} 有效"), waits=False)
+        if cmd.at_once and (reply := cmd.at_once(self, req)):
+            return Job(lambda _: reply, waits=False)
+        return Job(lambda leave: handler(self, replace(req, leave=leave)), waits=not cmd.views(req))
+
+    def _expect(self, chat_id: str, turn: Turn) -> None:
+        self._open[chat_id].append(turn)
 
     def new_story(self, chat_id: str, idea: str) -> list[Beat]:
         if not idea:
@@ -338,12 +379,12 @@ class Bot:
 
     def set_avatar(self, chat_id: str, name: str, image: bytes) -> str:
         """替目前故事的角色換頭像（只影響這個故事）。"""
-        return self._set_image(chat_id, name, image, "頭像", self.avatar_dir, lambda f: {"avatar": f}, square_png, "png")
+        return self._set_image(chat_id, name, image, "頭像", self.avatar_dir, lambda f: {"avatar": f}, keep_avatar)
 
     def set_portrait(self, chat_id: str, name: str, image: bytes) -> str:
         """替目前故事的角色換立繪（只影響這個故事）。原本的外觀描述可能和新的圖不同，一併清掉，改以圖為準。"""
         fields = lambda f: {"portrait": f, "look": ""}  # noqa: E731
-        return self._set_image(chat_id, name, image, "立繪", self.portrait_dir, fields, portrait_jpg, "jpg")
+        return self._set_image(chat_id, name, image, "立繪", self.portrait_dir, fields, keep_portrait)
 
     def _set_image(
         self,
@@ -353,8 +394,7 @@ class Bot:
         label: str,
         folder: Path | None,
         fields: Callable[[str], dict[str, str]],
-        convert: Callable[[bytes, Path], str],
-        extension: str,
+        store: Callable[[bytes, Path], str],
     ) -> str:
         if not folder:
             return f"伺服器沒有設定{label}目錄"
@@ -364,9 +404,8 @@ class Bot:
                 return NO_STORY
             if name not in s.card.names():
                 return unknown_character(name, s.card)
-            filename = f"story{s.id}-{hashlib.sha256(image).hexdigest()[:12]}.{extension}"
             try:
-                convert(image, folder / filename)
+                filename = store(image, folder)
             except ImageTooLarge:
                 return f"圖片尺寸太大，請縮到 {MAX_PIXELS // 1_000_000} 百萬像素以內（例如 4000×4000）"
             except ImageTooSmall:
@@ -378,13 +417,14 @@ class Bot:
 
     def set_voice(self, chat_id: str, arg: str) -> str:
         """「角色 編號」或「角色 Fish 聲音 ID」；沒有參數時列出目前的聲音。"""
+        name, _, key = (part.strip() for part in arg.rpartition(" "))
+        if not name:
+            s = self.stories.active(chat_id)
+            return f"《{s.title}》的聲音\n{voice_menu(s.card)}" if s else NO_STORY
         with self._locks[chat_id]:
             s = self.stories.active(chat_id)
             if not s:
                 return NO_STORY
-            name, _, key = (part.strip() for part in arg.rpartition(" "))
-            if not name:
-                return f"《{s.title}》的聲音\n{voice_menu(s.card)}"
             if name not in s.card.names():
                 return unknown_character(name, s.card)
             voice = find_voice(key)
@@ -418,9 +458,6 @@ class Bot:
     ) -> tuple[str, list[Beat]]:
         """回傳（完整回覆、尚未送出的段落）。keep 是簡轉繁時不能改的名字。"""
         names = card.names()
-        if emit is None or not hasattr(self.llm, "stream"):
-            answer = to_traditional(self.llm.chat(system, history), keep)
-            return answer, st.parse_script(answer, names)
         for attempt in range(STREAM_ATTEMPTS):
             answer, sent = "", 0
             try:
@@ -428,7 +465,7 @@ class Bot:
                     answer += piece
                     # parse_script 會合併同角色的連續段落，所以除了最後一段，其餘都已定稿
                     done = st.parse_script(answer, names)[:-1]
-                    if len(done) > sent:
+                    if emit and len(done) > sent:
                         try:
                             emit(done[sent:])
                         except Exception:
@@ -470,8 +507,9 @@ class Bot:
 
     @contextmanager
     def _taking(self, chat_id: str, turn: Turn) -> Iterator[None]:
-        """登記這一輪並等前面的做完；等待中、生成中都可以被 undo 取消。"""
-        self._open[chat_id].append(turn)
+        """做這一輪的期間不讓別人改這個故事；等待中、生成中都可以被 undo 取消。"""
+        if turn not in self._open[chat_id]:
+            self._expect(chat_id, turn)
         try:
             with self._locks[chat_id]:
                 yield
@@ -555,17 +593,30 @@ class Bot:
 
     def undo(self, chat_id: str, turn: Turn | None = None) -> Reply:
         """收回最近的一輪：還沒有結果就中斷，已經存檔就從故事刪除。指定 turn 時只收回那一輪，它不是最近的就不動。"""
+        return self.withdraw(chat_id, turn).now()
+
+    def withdraw(self, chat_id: str, turn: Turn | None = None) -> Job:
+        """同 undo，但像 receive 一樣分成兩步：能中斷的在這裡就中斷，要從故事刪除的排隊做。"""
+        if reply := self._interrupt(chat_id, turn):
+            return Job(lambda _: reply, waits=False)
+        return Job(lambda _: self._take_back(chat_id, turn))
+
+    def _interrupt(self, chat_id: str, turn: Turn | None = None) -> Reply | None:
+        """中斷還沒有結果的那一輪，不會等待；沒有可以中斷的就是 None。"""
         waiting = [t for t in reversed(self._open[chat_id][:]) if not t.cancelled]
         if turn is None:
-            if waiting and waiting[0].cancel():
-                return notice("（已中斷）")
-        elif turn.cancel():
+            return notice("（已中斷）") if waiting and waiting[0].cancel() else None
+        if turn.cancel():
             return notice("（已中斷）")
-        elif turn.id is not None:
+        if turn.id is not None:
             # 這一輪正在重新生成：整輪都要收回，不用等它寫完
             for t in waiting:
                 if t.id == turn.id:
                     t.cancel()
+        return None
+
+    def _take_back(self, chat_id: str, turn: Turn | None = None) -> Reply:
+        """從故事刪除最近的一輪。"""
         with self._locks[chat_id]:
             failed = self._failed.get(chat_id)
             if failed and turn in (None, failed):
@@ -588,16 +639,18 @@ class Bot:
         chat_id: str,
         make: Callable[[Studio], Callable[[Card, list[Message], Commission], Media]],
         turn: Turn | None = None,
+        leave: Callable[[], None] = lambda: None,
     ) -> Reply:
         """把最後一段回覆做成圖片、語音或影片（make 選出 Studio 的 picture、reading 或 film）。對話不會改變。"""
         turn = turn or Turn()
         if not self.studio:
             return notice("這個 bot 沒有開啟圖片、語音與影片功能（IMAGE_MODEL、SOUND_MODEL、VIDEO_MODEL 沒有設定）")
-        # 還在生成的那一輪寫完才知道最後一段是什麼；做圖要幾十秒，期間不佔著鎖，故事可以繼續
+        # 前面的話做完才知道最後一段是什麼；做圖要幾十秒，期間不佔著鎖與順序，故事可以繼續
         with self._locks[chat_id]:
             s, rows = self.stories.active_with_recent(chat_id)
             # 不受前情提要影響：兩次 /video 之間舊對話被摘要掉時，仍然認得出是同一支影片
             recent = self.stories.before(s.id, rows[-1][0] + 1, FILM_BEFORE + 1) if rows else []
+        leave()
         if turn.cancelled:
             return Reply([], Kind.CANCELLED)
         if not s:
@@ -680,6 +733,14 @@ def _whoami(bot: Bot, r: Request) -> Reply:
     return notice(f"名稱：{r.player.name}\nID：{r.player.id}" if r.player else "無法辨識你是誰")
 
 
+def _always(r: Request) -> bool:
+    return True
+
+
+def _without_arg(r: Request) -> bool:
+    return not r.arg
+
+
 # 所有指令。/help 的內容、各平台的指令選單與 respond 的分派都由這張表產生
 COMMANDS: dict[str, Command] = {
     c.name: c
@@ -692,6 +753,7 @@ COMMANDS: dict[str, Command] = {
             arg="編號",
             arg_optional=True,
             aliases=("/list",),
+            views=_without_arg,
         ),
         Command(
             "new",
@@ -701,40 +763,43 @@ COMMANDS: dict[str, Command] = {
             arg="構想",
         ),
         Command("addnpc", lambda b, r: notice(b.add_npc(r.chat_id, r.arg)), "在目前故事加入新角色", "在目前故事加入新角色", arg="構想"),
-        Command("cast", lambda b, r: notice(b._cast(r.chat_id)), "角色陣容", "查看角色陣容"),
+        Command("cast", lambda b, r: notice(b._cast(r.chat_id)), "角色陣容", "查看角色陣容", views=_always),
         Command(
             "continue",
             lambda b, r: b.chat(CONTINUE, r.chat_id, r.emit, turn=r.turn),
             "你暫不行動，讓角色們推進劇情",
             "你暫不行動，讓角色們自己推進劇情",
+            at_once=lambda b, r: b._expect(r.chat_id, r.turn),
         ),
         Command(
             "retry",
             lambda b, r: b.regenerate(r.chat_id, r.emit, r.turn),
             "對上一段回覆不滿意，重新生成",
             "對上一段回覆不滿意，重新生成（你說的那句不變）",
+            at_once=lambda b, r: b._expect(r.chat_id, r.turn),
         ),
         Command(
             "undo",
-            lambda b, r: b.undo(r.chat_id),
+            lambda b, r: b._take_back(r.chat_id),
             "收回你剛才那句話和它的回覆；還在生成就中斷",
             "收回你剛才那句話和它的回覆，可以連續往回收；還在生成就直接中斷",
+            at_once=lambda b, r: b._interrupt(r.chat_id),
         ),
         Command(
             "image",
-            lambda b, r: b.depict(r.chat_id, lambda studio: studio.picture, r.turn),
+            lambda b, r: b.depict(r.chat_id, lambda studio: studio.picture, r.turn, r.leave),
             "把上一段回覆畫成圖片",
             "把上一段回覆畫成圖片",
         ),
         Command(
             "sound",
-            lambda b, r: b.depict(r.chat_id, lambda studio: studio.reading, r.turn),
+            lambda b, r: b.depict(r.chat_id, lambda studio: studio.reading, r.turn, r.leave),
             "把上一段回覆唸出來（對白是日文）",
             "把上一段回覆唸出來：旁白唸中文，角色用各自的聲音唸日文",
         ),
         Command(
             "video",
-            lambda b, r: b.depict(r.chat_id, lambda studio: studio.film, r.turn),
+            lambda b, r: b.depict(r.chat_id, lambda studio: studio.film, r.turn, r.leave),
             "把上一段回覆拍成動畫（你的視角）",
             "把上一段回覆拍成動畫：你的視角，角色用日文說出每一句對白，附中文字幕；要等幾分鐘，每天有次數上限",
         ),
@@ -751,6 +816,7 @@ COMMANDS: dict[str, Command] = {
             "前情提要與故事記住的事",
             "前情提要與故事記住的事",
             aliases=("/memory",),
+            views=_always,
         ),
         Command(
             "switch",
@@ -760,6 +826,7 @@ COMMANDS: dict[str, Command] = {
             arg="編號",
             arg_optional=True,
             aliases=("/stories",),
+            views=_without_arg,
         ),
         Command(
             "avatar",
@@ -781,6 +848,7 @@ COMMANDS: dict[str, Command] = {
             "查看或更換角色的聲音",
             "查看角色的聲音；「/voice 角色 編號」更換",
             arg="角色與編號",
+            views=_without_arg,
         ),
         Command(
             "name",
@@ -788,10 +856,11 @@ COMMANDS: dict[str, Command] = {
             "設定你在這個頻道故事裡的名字（重設：改回原本的顯示名稱）",
             "設定你在這個頻道故事裡的名字（/name 重設 改回原本的顯示名稱）",
             arg="名字",
+            views=_without_arg,
         ),
-        Command("help", lambda b, r: notice(HELP_TEXT), "指令說明", aliases=("help", "說明", "/start")),
+        Command("help", lambda b, r: notice(HELP_TEXT), "指令說明", aliases=("help", "說明", "/start"), views=_always),
         # Discord 自己有 /me，打了不會傳到 bot；/me 只在 Telegram 有用
-        Command("whoami", _whoami, aliases=("/me",)),
+        Command("whoami", _whoami, aliases=("/me",), views=_always),
     ]
 }
 

@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from support import ManualTimers
+from support import ManualTimers, Streams
 from support import make_bot as build_bot
 
 from line_bot import story as st
@@ -32,7 +32,7 @@ CARD = {
 REPLY = "[旁白] 燭火搖曳。\n[公主] 「宰相，你太多話了。」\n[宰相] 「臣只是擔心殿下。」"
 
 
-class FakeLLM:
+class FakeLLM(Streams):
     def __init__(self):
         self.resp, self.err = REPLY, None
         self.system, self.history = "", []

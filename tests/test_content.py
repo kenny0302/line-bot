@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
+from support import Streams
 from support import make_bot as build_bot
 
 from line_bot.app import create_app
@@ -16,7 +17,7 @@ from line_bot.story import Beat
 DESC = "[Character Description]\n名字：測試獅\n- 口頭禪：「呵呵呵」\n稱呼玩家為「弟弟」"
 
 
-class FakeLLM:
+class FakeLLM(Streams):
     def __init__(self):
         self.system = ""
 
@@ -59,7 +60,7 @@ def test_library_loads_scenarios_and_avatars(lib, tmp_path):
     solo = lib.find("lion")
     assert solo.opening == "[測試獅] （她從沙發上抬頭）「你終於回來啦～」"
     assert lib.find("1").id == "duo" and lib.find("9") is None
-    with Image.open(tmp_path / "avatars" / "lion.png") as im:
+    with Image.open(tmp_path / "avatars" / solo.cast[0].avatar) as im:
         assert im.format == "PNG" and im.size == (256, 256)
 
 
@@ -98,8 +99,9 @@ def test_cast_shows_intro_only_for_authored(bot):
 
 def test_icons(bot):
     bot.respond("/play duo", "c")
-    icons = bot.icons("c")
-    assert icons == {"測試獅": "https://bot.example.com/avatars/lion.png"}
+    avatar = bot.stories.active("c").card.avatars()["測試獅"]
+    assert avatar.endswith(".png")
+    assert bot.icons("c") == {"測試獅": f"https://bot.example.com/avatars/{avatar}"}
     bot.public_url = "http://insecure"
     assert bot.icons("c") == {}
 
@@ -114,13 +116,31 @@ def test_character_file_fixes_voice_look_and_portrait(tmp_path):
     write(folder / "b.yaml", {"name": "乙", "description": "x", "opening": "嗨"})
     lib = Library.load(tmp_path / "content", tmp_path / "avatars", tmp_path / "portraits")
     card = lib.find("a").to_card()
-    assert (card.voices(), card.looks(), card.portraits()) == ({"甲": "v1"}, {"甲": "a tall man"}, {"甲": "a.jpg"})
-    with Image.open(tmp_path / "portraits" / "a.jpg") as im:
+    assert (card.voices(), card.looks(), card.portraits()) == ({"甲": "v1"}, {"甲": "a tall man"}, {"甲": lib.characters["a"].portrait})
+    with Image.open(tmp_path / "portraits" / card.portraits()["甲"]) as im:
         assert im.size == (600, 900)
     # 沒寫的之後才決定，決定後補得上
     blank = lib.find("b").to_card()
     assert (blank.voices(), blank.looks(), blank.portraits()) == ({}, {"乙": ""}, {})
     assert blank.with_traits({"乙": {"voice": "v2", "look": "short"}}).looks() == {"乙": "short"}
+
+
+def test_new_pictures_do_not_change_the_stories_already_started(tmp_path):
+    folder, kept = tmp_path / "content" / "characters", tmp_path / "kept"
+    write(folder / "a.yaml", {"name": "甲", "description": "x", "opening": "嗨", "avatar": "p.png", "portrait": "p.png"})
+
+    def load(color):
+        Image.new("RGB", (600, 900), color).save(folder / "p.png")
+        card = Library.load(tmp_path / "content", kept, kept).find("a").to_card()
+        return [kept / card.avatars()["甲"], kept / card.portraits()["甲"]]
+
+    old = load("red")
+    before = [path.read_bytes() for path in old]
+    new = load("blue")
+    # 影片是否過期、頭像的快取都只看檔名：不同的圖要有不同的檔名
+    assert not set(old) & set(new) and all(path.is_file() for path in new)
+    assert [path.read_bytes() for path in old] == before
+    assert load("red") == old and len(list(kept.iterdir())) == 4
 
 
 def test_avatar_endpoint(content, tmp_path):
@@ -129,14 +149,14 @@ def test_avatar_endpoint(content, tmp_path):
         llm_model=None, llm_api_key=None, llm_effort=None, history_turns=10, memory_enabled=False,
         memory_llm_model=None, data_dir=tmp_path, content_dir=content,
     )
-    Library.load(content, tmp_path / "avatars", tmp_path / "portraits")
+    lib = Library.load(content, tmp_path / "avatars", tmp_path / "portraits")
 
     class Dummy:
         def handle(self, ev):
             pass
 
     client = TestClient(create_app(settings, bot=Dummy()))
-    r = client.get("/avatars/lion.png")
+    r = client.get(f"/avatars/{lib.characters['lion'].avatar}")
     assert r.status_code == 200 and r.headers["content-type"] == "image/png"
     assert client.get("/avatars/missing.png").status_code == 404
     assert client.get("/avatars/..%2Fs.db").status_code == 404
