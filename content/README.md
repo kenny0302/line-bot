@@ -8,7 +8,7 @@ content/
   scenarios/<劇本id>.yaml    多角色劇本（選填）
 ```
 
-- 角色有 `opening` 就會自動出現在 `/list`，可單獨 `/play`。
+- 角色有 `opening` 就會自動出現在 `/play` 的列表，可單獨開始。
 - 多個角色同台用 `scenarios/`，`cast` 填角色 id。
 - 修改後重啟 bot 生效（VM 上：`cd /opt/line-bot/deploy && sudo docker compose restart bot`）。
 - 已開始的故事會保存當時的角色卡快照，修改角色卡只影響之後 `/play` 的新故事。
@@ -18,7 +18,7 @@ content/
 | 欄位 | 必填 | 說明 |
 |---|---|---|
 | `name` | ✓ | 顯示名稱（Discord 上最多顯示 80 字） |
-| `intro` | | 簡介，`/list`、`/cast` 給玩家看 |
+| `intro` | | 簡介，`/play` 的列表與 `/cast` 給玩家看 |
 | `gender` | | 性別 |
 | `avatar` | | 頭像檔名（相對於此 yaml） |
 | `voice` | | `/sound`、`/video` 用的 Fish Audio 聲音 ID（聲音頁網址 `/m/` 後面那串）。省略時第一次開口自動選，每個故事各選一次 |

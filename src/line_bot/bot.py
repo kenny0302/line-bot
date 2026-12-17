@@ -40,7 +40,7 @@ log = logging.getLogger(__name__)
 # 影片的每日額度在台灣時間午夜重新計算
 TAIWAN = timezone(timedelta(hours=8))
 
-NO_STORY = "還沒有進行中的故事。用 /list 挑選劇本，或用「/new 構想」讓 AI 創作，例如：\n/new 我是迷路的旅人，森林裡住著傲嬌魔女和她的使魔黑貓"
+NO_STORY = "還沒有進行中的故事。用 /play 挑選劇本，或用「/new 構想」讓 AI 創作，例如：\n/new 我是迷路的旅人，森林裡住著傲嬌魔女和她的使魔黑貓"
 
 NO_RETRY = "沒有可以重新生成的回覆：要先有一輪對話（開場白不能重新生成）"
 NO_UNDO = "沒有可以收回的對話：開場白、以及已經整理進前情提要的對話不能收回"
@@ -122,6 +122,8 @@ class Command:
     menu: str | None = None
     help: str | None = None
     arg: str | None = None
+    # 參數可以不填，例如 /play 不帶編號會列出劇本
+    arg_optional: bool = False
     aliases: tuple[str, ...] = ()
     # 只在這些平台有效；None 表示全部。handler 為 None 的由平台自己處理（例如 Discord 的 /avatar 要附圖）
     platforms: frozenset[str] | None = None
@@ -292,9 +294,12 @@ class Bot:
         return "劇本列表：\n" + "\n".join(lines) + "\n\n用「/play 編號」開始"
 
     def play(self, chat_id: str, key: str) -> list[Beat]:
+        """沒有 key 時列出劇本。"""
+        if not key:
+            return [sys(self._list_scenarios())]
         sc = self.library.find(key)
         if not sc:
-            return [sys("找不到這個劇本，用 /list 查看編號")]
+            return [sys("找不到這個劇本，只打 /play 可以查看編號")]
         card = sc.to_card()
         with self._locks[chat_id]:
             self.stories.start(chat_id, card)
@@ -632,17 +637,18 @@ class Bot:
         return f"《{s.title}》\n{s.card.render(full=False)}" if s else NO_STORY
 
     def _recap(self, chat_id: str) -> str:
+        """前情提要，以及長期記憶記住的事。"""
         s = self.stories.active(chat_id)
         if not s:
             return NO_STORY
-        return f"《{s.title}》前情提要：\n{s.summary}" if s.summary else "劇情還不長，還沒有前情提要"
-
-    def _memories(self, chat_id: str) -> str:
-        s = self.stories.active(chat_id)
-        if not s:
-            return NO_STORY
-        items = self.memory.list(chat_id, s.id)
-        return "故事記得：\n" + "\n".join(f"- {m}" for m in items) if items else "還沒有記住的事"
+        recap = f"《{s.title}》前情提要：\n{s.summary}" if s.summary else f"《{s.title}》劇情還不長，還沒有前情提要"
+        try:
+            items = self.memory.list(chat_id, s.id)
+        except Exception:
+            # 讀不到記憶時，前情提要還是要給
+            log.exception("memory list failed")
+            return f"{recap}\n\n（記住的事暫時讀不到，請稍後再試）"
+        return f"{recap}\n\n" + ("故事記得：\n" + "\n".join(f"- {m}" for m in items) if items else "還沒有記住的事")
 
     def _list_stories(self, chat_id: str) -> str:
         stories = self.stories.list(chat_id)
@@ -656,9 +662,12 @@ class Bot:
         return "你的故事：\n" + "\n".join(lines) + "\n\n用「/switch 編號」切換"
 
     def _switch(self, chat_id: str, arg: str) -> str:
+        """沒有編號時列出故事。"""
+        if not arg:
+            return self._list_stories(chat_id)
         stories = self.stories.list(chat_id)
         if not arg.isdigit() or not 1 <= int(arg) <= len(stories):
-            return "請輸入正確的編號，例如 /switch 1（用 /stories 查看）"
+            return "請輸入正確的編號，例如 /switch 1（只打 /switch 可以查看）"
         with self._locks[chat_id]:
             s = self.stories.switch(chat_id, stories[int(arg) - 1].id)
         return f"已切換到《{s.title}》\n\n用 /recap 回顧前情"
@@ -667,7 +676,7 @@ class Bot:
 PLATFORM_NAMES = {"discord": "Discord", "telegram": "Telegram"}
 
 
-def _me(bot: Bot, r: Request) -> Reply:
+def _whoami(bot: Bot, r: Request) -> Reply:
     return notice(f"名稱：{r.player.name}\nID：{r.player.id}" if r.player else "無法辨識你是誰")
 
 
@@ -675,8 +684,15 @@ def _me(bot: Bot, r: Request) -> Reply:
 COMMANDS: dict[str, Command] = {
     c.name: c
     for c in [
-        Command("list", lambda b, r: notice(b._list_scenarios()), "劇本列表", "劇本列表"),
-        Command("play", lambda b, r: Reply(b.play(r.chat_id, r.arg)), "開始劇本", "開始劇本", arg="編號"),
+        Command(
+            "play",
+            lambda b, r: Reply(b.play(r.chat_id, r.arg)),
+            "劇本列表；加上編號就開始那個劇本",
+            "開始劇本；不加編號會列出劇本",
+            arg="編號",
+            arg_optional=True,
+            aliases=("/list",),
+        ),
         Command(
             "new",
             lambda b, r: Reply(b.new_story(r.chat_id, r.arg)),
@@ -685,20 +701,18 @@ COMMANDS: dict[str, Command] = {
             arg="構想",
         ),
         Command("addnpc", lambda b, r: notice(b.add_npc(r.chat_id, r.arg)), "在目前故事加入新角色", "在目前故事加入新角色", arg="構想"),
-        Command("cast", lambda b, r: notice(b._cast(r.chat_id)), "角色陣容", "查看角色陣容", aliases=("/character",)),
+        Command("cast", lambda b, r: notice(b._cast(r.chat_id)), "角色陣容", "查看角色陣容"),
         Command(
             "continue",
             lambda b, r: b.chat(CONTINUE, r.chat_id, r.emit, turn=r.turn),
             "你暫不行動，讓角色們推進劇情",
             "你暫不行動，讓角色們自己推進劇情",
-            aliases=("/next",),
         ),
         Command(
             "retry",
             lambda b, r: b.regenerate(r.chat_id, r.emit, r.turn),
             "對上一段回覆不滿意，重新生成",
             "對上一段回覆不滿意，重新生成（你說的那句不變）",
-            aliases=("/regen", "/reroll"),
         ),
         Command(
             "undo",
@@ -731,10 +745,22 @@ COMMANDS: dict[str, Command] = {
             "目前的故事從頭開始，並刪除舊進度（會先確認）",
             "目前的故事從頭開始，並刪除舊的對話與記憶（會先請你確認）",
         ),
-        Command("recap", lambda b, r: notice(b._recap(r.chat_id)), "前情提要", "前情提要"),
-        Command("memory", lambda b, r: notice(b._memories(r.chat_id)), "故事記住的事", "故事記住的事"),
-        Command("stories", lambda b, r: notice(b._list_stories(r.chat_id)), "這個頻道的所有故事", "所有故事"),
-        Command("switch", lambda b, r: notice(b._switch(r.chat_id, r.arg)), "切換故事", "切換故事", arg="編號"),
+        Command(
+            "recap",
+            lambda b, r: notice(b._recap(r.chat_id)),
+            "前情提要與故事記住的事",
+            "前情提要與故事記住的事",
+            aliases=("/memory",),
+        ),
+        Command(
+            "switch",
+            lambda b, r: notice(b._switch(r.chat_id, r.arg)),
+            "這個頻道的所有故事；加上編號就切換",
+            "切換故事；不加編號會列出所有故事",
+            arg="編號",
+            arg_optional=True,
+            aliases=("/stories",),
+        ),
         Command(
             "avatar",
             None,
@@ -764,8 +790,8 @@ COMMANDS: dict[str, Command] = {
             arg="名字",
         ),
         Command("help", lambda b, r: notice(HELP_TEXT), "指令說明", aliases=("help", "說明", "/start")),
-        Command("me", _me),
-        Command("ping", lambda b, r: notice("pong")),
+        # Discord 自己有 /me，打了不會傳到 bot；/me 只在 Telegram 有用
+        Command("whoami", _whoami, aliases=("/me",)),
     ]
 }
 

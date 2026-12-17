@@ -107,5 +107,5 @@ def test_retry_that_was_half_sent_is_cleaned_up_by_the_next_one(play):
 
 def test_notices_do_not_change_what_retry_takes_back(play):
     play("早安")
-    help_text = play("/ping")[-1]
+    help_text = play("/help")[-1]
     assert play("/retry") == [help_text, "2上", "2下"]

@@ -1,7 +1,5 @@
 """/retry：對上一段回覆不滿意時重新生成。"""
 
-
-import pytest
 from support import make_bot as build_bot
 
 from line_bot.bot import CONTINUE, NO_RETRY, NO_STORY, Kind, Reply
@@ -67,11 +65,10 @@ def test_retry_replaces_the_last_reply_and_keeps_what_the_player_said(tmp_path):
     assert FIRST not in llm.histories[1] and llm.histories[1][-1].endswith("早安")
 
 
-@pytest.mark.parametrize("alias", ["/regen", "/reroll", "/RETRY"])
-def test_retry_aliases(tmp_path, alias):
+def test_commands_ignore_case(tmp_path):
     b = make(tmp_path, ScriptedLLM(FIRST, SECOND))
     b.respond("早安", "c")
-    b.respond(alias, "c")
+    b.respond("/RETRY", "c")
     assert saved(b)[-1] == SECOND
 
 

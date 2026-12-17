@@ -70,7 +70,8 @@ def bot(lib, tmp_path):
 
 
 def test_list_and_play(bot):
-    listing = bot.respond("/list", "c").beats[0].text
+    listing = bot.respond("/play", "c").beats[0].text
+    assert bot.stories.active("c") is None
     assert "1. 《雙人劇本》測試獅、黑貓" in listing and "2. 《測試獅》測試獅\n　 大獅" in listing
     intro, *opening = bot.respond("/play 2", "c").beats
     assert "《測試獅》開始" in intro.text

@@ -128,7 +128,7 @@ class Mem0Memory:
 
     @staticmethod
     def _chapter_scope(chat_id: str, story_id: int) -> dict:
-        # 章節紀錄放在另一個 run_id，不會混進 /memory 的清單與一般記憶的搜尋
+        # 章節紀錄放在另一個 run_id，不會混進 /recap 的清單與一般記憶的搜尋
         return {"user_id": chat_id, "run_id": f"{story_id}:chapter"}
 
     def add_chapter(self, chat_id: str, story_id: int, text: str) -> None:

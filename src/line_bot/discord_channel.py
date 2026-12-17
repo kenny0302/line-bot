@@ -7,7 +7,7 @@ import logging
 import discord
 from discord import app_commands
 
-from .bot import Bot, Player, menu
+from .bot import Bot, Command, Player, menu
 from .media import Media
 from .session import ChannelSession
 from .story import Beat
@@ -113,7 +113,7 @@ class DiscordChannel:
 
         # 斜線指令：對應到同名的文字指令
         for command in menu("discord"):
-            tree.add_command(self._slash(command.name, command.menu, command.arg))
+            tree.add_command(self._slash(command))
 
     def _slash_picture(self, command: str, desc: str) -> app_commands.Command:
         @app_commands.rename(name="角色", image="圖片")
@@ -124,22 +124,26 @@ class DiscordChannel:
 
         return app_commands.Command(name=command, description=desc, callback=run)
 
-    def _slash(self, name: str, desc: str, arg: str | None) -> app_commands.Command:
+    def _slash(self, command: Command) -> app_commands.Command:
         async def run(interaction: discord.Interaction, value: str = ""):
             await interaction.response.defer(ephemeral=True, thinking=True)
-            await self.handle(interaction.channel, f"/{name} {value}".strip(), interaction.user)
+            await self.handle(interaction.channel, f"/{command.name} {value}".strip(), interaction.user)
             await interaction.delete_original_response()
 
-        if arg:
-            async def callback(interaction: discord.Interaction, value: str):
-                await run(interaction, value)
+        if command.arg:
+            if command.arg_optional:
+                async def callback(interaction: discord.Interaction, value: str = ""):
+                    await run(interaction, value)
+            else:
+                async def callback(interaction: discord.Interaction, value: str):
+                    await run(interaction, value)
 
-            callback = app_commands.rename(value=arg)(callback)
+            callback = app_commands.rename(value=command.arg)(callback)
         else:
             async def callback(interaction: discord.Interaction):
                 await run(interaction)
 
-        return app_commands.Command(name=name, description=desc, callback=callback)
+        return app_commands.Command(name=command.name, description=command.menu, callback=callback)
 
     async def _sync(self, guild: discord.Guild) -> None:
         # 以伺服器為單位同步，指令立即生效（全域同步要等最多一小時）

@@ -124,7 +124,6 @@ def plain(beats):
 
 
 def test_basic_commands(bot):
-    assert plain(bot.respond("/ping", "c").beats) == ["pong"]
     assert plain(bot.respond("/HELP", "c").beats) == [HELP_TEXT]
 
 
@@ -322,6 +321,7 @@ def test_summarize_compresses_old_turns(llm, mem, db):
         b.respond(s, "c")
     assert llm.summaries == 1
     assert b.stories.active("c").summary == "摘要1"
+    assert "前情提要：\n摘要1\n\n" in b.respond("/recap", "c").beats[0].text
     b.respond("三", "c")
     assert "<前情提要>\n摘要1" in llm.system
     assert texts(llm.history) == ["二", REPLY, "三"]
@@ -331,12 +331,31 @@ def test_stories_and_switch_are_isolated(bot, llm, mem):
     bot.respond("/new 第一個", "c")
     bot.respond("故事一的事", "c")
     bot.respond("/new 第二個", "c")
-    assert plain(bot.respond("/memory", "c").beats) == ["還沒有記住的事"]
-    listing = bot.respond("/stories", "c").beats[0].text
+    assert bot.respond("/recap", "c").beats[0].text.endswith("》劇情還不長，還沒有前情提要\n\n還沒有記住的事")
+    listing = bot.respond("/switch", "c").beats[0].text
     assert "　1." in listing and "▶2." in listing and "公主、宰相" in listing
     assert "已切換" in bot.respond("/switch 1", "c").beats[0].text
-    assert plain(bot.respond("/memory", "c").beats) == ["故事記得：\n- 故事一的事"]
-    assert plain(bot.respond("/stories", "other").beats) == [NO_STORY]
+    assert bot.respond("/recap", "c").beats[0].text.endswith("\n\n故事記得：\n- 故事一的事")
+    assert "正確的編號" in bot.respond("/switch 9", "c").beats[0].text
+    assert plain(bot.respond("/switch", "other").beats) == [NO_STORY]
+
+
+def test_recap_is_shown_when_the_memories_cannot_be_read(bot, mem, monkeypatch):
+    bot.respond("/new 王城", "c")
+
+    def broken(chat_id, story_id):
+        raise RuntimeError("qdrant down")
+
+    monkeypatch.setattr(mem, "list", broken)
+    text = bot.respond("/recap", "c").beats[0].text
+    assert "還沒有前情提要" in text and "讀不到" in text and "還沒有記住的事" not in text
+
+
+@pytest.mark.parametrize("old, new", [("/list", "/play"), ("/stories", "/switch"), ("/memory", "/recap")])
+def test_merged_commands_still_work_under_their_old_names(bot, old, new):
+    bot.respond("/new 王城", "c")
+    assert bot.respond(old, "c") == bot.respond(new, "c")
+    assert f"{old} " not in HELP_TEXT
 
 
 def test_failed_turns_are_not_saved(bot, llm, mem):
@@ -444,14 +463,25 @@ def test_commands_come_from_one_table(bot):
 
     assert plain(bot.respond("/start", "telegram:1").beats) == [HELP_TEXT]
     me = Player("7", "kenny")
-    assert plain(bot.respond("/me", "c", player=me).beats) == ["名稱：kenny\nID：7"]
+    assert plain(bot.respond("/whoami", "c", player=me).beats) == ["名稱：kenny\nID：7"]
     assert plain(bot.respond("/avatar 公主", "telegram:1").beats) == ["這個指令只在 Discord 有效"]
     # 選單只放有說明、由 Bot 處理、這個平台可用的指令
     assert "avatar" not in {c.name for c in menu("discord")} | {c.name for c in menu("telegram")}
-    assert {"me", "ping"}.isdisjoint(c.name for c in menu("telegram"))
+    assert "whoami" not in {c.name for c in menu("telegram")}
     for c in COMMANDS.values():
         if c.help:
             assert f"/{c.name}" in HELP_TEXT
+
+
+def test_command_names_do_not_clash_with_discord():
+    """Discord 內建的指令由它自己處理，同名的文字不會傳到 bot。"""
+    from line_bot.bot import COMMANDS
+
+    built_in = {
+        "ban", "gif", "giphy", "kick", "leave", "me", "msg", "nick", "shrug", "spoiler",
+        "tableflip", "tenor", "thread", "timeout", "tts", "unflip",
+    }
+    assert built_in.isdisjoint(COMMANDS)
 
 
 def test_store_reads_the_current_recap_watermark(db):

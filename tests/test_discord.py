@@ -120,7 +120,7 @@ def test_play_and_chat_stream_through_webhooks(tmp_path):
 def test_system_messages_come_from_bot_and_me_is_discord_user(tmp_path):
     dc, ch = make(tmp_path)
     asyncio.run(dc.handle(ch, "/list", FakeUser()))
-    asyncio.run(dc.handle(ch, "/me", FakeUser()))
+    asyncio.run(dc.handle(ch, "/whoami", FakeUser()))
     assert ch.log[0][0] == "bot" and "劇本列表" in ch.log[0][3]
     assert ch.log[1] == ("bot", None, None, "名稱：kenny\nID：7", False)
 
@@ -139,9 +139,36 @@ def test_dm_falls_back_to_bold_names(tmp_path):
 def test_slash_commands_registered(tmp_path):
     dc, _ = make(tmp_path)
     names = {c.name for c in dc.tree.get_commands()}
-    assert {"list", "play", "new", "continue", "switch", "help"} <= names
-    play = dc.tree.get_command("play")
-    assert [p.display_name for p in play.parameters] == ["編號"]
+    assert {"play", "new", "continue", "switch", "help"} <= names
+    # 不帶編號是列表，所以編號可以不填；構想一定要填
+    parameters = {n: [(p.display_name, p.required) for p in dc.tree.get_command(n).parameters] for n in ("play", "switch", "new")}
+    assert parameters == {"play": [("編號", False)], "switch": [("編號", False)], "new": [("構想", True)]}
+
+
+class FakeInteraction:
+    def __init__(self, channel):
+        self.channel, self.user, self.response = channel, FakeUser(), self
+
+    async def defer(self, **kw):
+        pass
+
+    async def delete_original_response(self):
+        pass
+
+
+def test_slash_commands_pass_on_their_name_and_number(tmp_path):
+    dc, ch = make(tmp_path)
+
+    def slash(name, *args):
+        before = len(ch.log)
+        asyncio.run(dc.tree.get_command(name).callback(FakeInteraction(ch), *args))
+        return "\n".join(text for *_, text, _ in ch.log[before:])
+
+    assert "劇本列表" in slash("play")
+    assert "《測試》開始" in slash("play", "1")
+    assert "你的故事" in slash("switch")
+    assert "已切換到《測試》" in slash("switch", "1")
+    assert "還沒有前情提要" in slash("recap")
 
 
 def test_identicons_and_custom_avatar(tmp_path):

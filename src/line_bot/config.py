@@ -60,7 +60,7 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
-        allowed = parse_ids("TELEGRAM_ALLOWED_USERS", "Telegram 使用者 ID，可用 /me 查")
+        allowed = parse_ids("TELEGRAM_ALLOWED_USERS", "Telegram 使用者 ID，可用 /whoami 查")
         discord_token = os.getenv("DISCORD_BOT_TOKEN") or None
         telegram_token = os.getenv("TELEGRAM_BOT_TOKEN") or None
         if not discord_token and not telegram_token:

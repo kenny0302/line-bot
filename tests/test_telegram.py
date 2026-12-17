@@ -212,7 +212,7 @@ def test_commands_are_registered(tmp_path):
     asyncio.run(ch.register_commands())
     (method, params), = api.calls
     names = [c["command"] for c in params["commands"]]
-    assert method == "setMyCommands" and {"list", "play", "new", "continue", "switch", "help"} <= set(names)
+    assert method == "setMyCommands" and {"play", "new", "continue", "switch", "help"} <= set(names)
     assert all(1 <= len(c["description"]) <= 256 for c in params["commands"])
 
 
