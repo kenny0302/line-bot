@@ -62,6 +62,23 @@ def test_mutants_are_not_judged_when_the_tests_already_fail(project):
     assert r.returncode == 2 and "抓到" not in r.stdout and "還沒全過" in r.stderr
 
 
+@pytest.mark.parametrize(
+    "wait",
+    [
+        "time.sleep(30)",
+        "threading.Thread(target=time.sleep, args=(30,)).start()",
+        "asyncio.run(asyncio.sleep(30))",
+    ],
+)
+def test_tests_that_really_wait_fail_at_once(project, wait):
+    shutil.copy(REPO / "tests/conftest.py", project / "tests")
+    (project / "tests/test_calc.py").write_text(
+        f"import asyncio, threading, time\n\n\ndef test_wait():\n    {wait}\n\n\ndef test_next():\n    time.sleep(0.01)\n"
+    )
+    r = run(project, sys.executable, "-m", "pytest", "-q", "tests")
+    assert r.returncode == 1 and "真的等待 30 秒" in r.stdout and " passed" in r.stdout, r.stdout
+
+
 FAKE_AWS = """#!{python}
 import json, os, sys
 args, log = sys.argv[1:], os.environ["AWS_LOG"]
@@ -163,3 +180,140 @@ def test_health_check_fails_unless_the_bot_is_healthy(deploy, tmp_path, health, 
     docker.chmod(0o755)
     r = run(tmp_path, "sh", "-c", sent()[-1], PATH=f"{docker.parent}{os.pathsep}{os.environ['PATH']}")
     assert r.returncode == code, r.stdout + r.stderr
+
+
+SERVER_AWS = """#!{python}
+import json, os, shutil, subprocess, sys
+from pathlib import Path
+args, bucket, server = sys.argv[1:], Path("{root}/s3"), "{root}/server"
+if args[:2] == ["s3", "cp"]:
+    shutil.copy(args[2], bucket / "x")
+elif args[:2] == ["s3", "presign"]:
+    print(bucket / "x")
+elif args[:2] == ["s3", "rm"]:
+    (bucket / "x").unlink(missing_ok=True)
+elif args[:2] == ["ssm", "send-command"]:
+    script = "\\n".join(json.loads(args[args.index("--parameters") + 1])["commands"])
+    r = subprocess.run(["sh", "-c", script.replace("/opt/line-bot/deploy", server)], capture_output=True, text=True)
+    status = "Failed" if r.returncode else "Success"
+    out = {{"Status": status, "StandardOutputContent": r.stdout, "StandardErrorContent": r.stderr}}
+    (bucket / "result").write_text(json.dumps(out))
+    print("cid")
+else:
+    print(json.loads((bucket / "result").read_text())[args[args.index("--query") + 1]])
+"""
+
+
+@pytest.fixture
+def push(deploy, tmp_path):
+    """push-env.sh 對著一台假的伺服器：指令真的會執行。回傳（執行，伺服器的 .env，重啟次數）。"""
+    start, _ = deploy
+    for name in ("server", "s3"):
+        (tmp_path / name).mkdir()
+    for name, text in {
+        "aws": SERVER_AWS.format(python=sys.executable, root=tmp_path),
+        "curl": '#!/bin/sh\ncp "$4" "$3"\n',
+        "docker": f"#!/bin/sh\necho x >> {tmp_path}/restarts\n",
+    }.items():
+        (tmp_path / "bin" / name).write_text(text)
+        (tmp_path / "bin" / name).chmod(0o755)
+    env, restarts = tmp_path / "server/.env", tmp_path / "restarts"
+
+    def go(local, server, answer="y\n"):
+        (tmp_path / "repo/.env").write_text(local)
+        if server is not None:
+            env.write_text(server)
+        r = run(
+            tmp_path / "repo", "./deploy/push-env.sh", stdin=answer,
+            PATH=f"{tmp_path}/bin{os.pathsep}{os.environ['PATH']}", POLL_SECONDS="0",
+        )
+        # 值不能出現在畫面上；S3 與伺服器不留暫存檔
+        assert "secret" not in r.stdout + r.stderr
+        assert not (tmp_path / "s3/x").exists() and {p.name for p in env.parent.iterdir()} <= {".env"}
+        return r
+
+    return go, env, lambda: len(restarts.read_text().split()) if restarts.exists() else 0
+
+
+SERVER = "DOMAIN=example.invalid\nKEY=secret-1\n"
+
+
+def test_settings_only_on_the_server_are_never_lost(push):
+    go, env, restarts = push
+    server = SERVER + "VIDEO_MODEL=secret-2\nUNUSED=\n"
+    r = go("KEY=secret-3\n", server)
+    assert r.returncode == 1 and "  VIDEO_MODEL\n" in r.stderr and "UNUSED" not in r.stderr
+    assert env.read_text() == server and restarts() == 0
+    # 真的不要的設定寫成空的
+    assert go("KEY=secret-3\nVIDEO_MODEL=\n", server).returncode == 0
+    assert "VIDEO_MODEL=\n" in env.read_text() and restarts() == 1
+
+
+def test_overwriting_needs_a_yes(push):
+    go, env, restarts = push
+    local = "KEY=secret-a=b\nNEW=secret-2\nPUBLIC_URL=secret-local"
+    for answer in ("", "n\n"):
+        r = go(local, SERVER, answer)
+        assert r.returncode == 1 and "值：\n  KEY\n會新增：\n  NEW\n" in r.stdout
+        assert env.read_text() == SERVER and restarts() == 0
+    assert go(local, SERVER).returncode == 0
+    assert env.read_text() == "KEY=secret-a=b\nNEW=secret-2\nDOMAIN=example.invalid\n" and restarts() == 1
+
+
+def test_same_settings_do_not_restart_the_bot(push):
+    go, _, restarts = push
+    assert go("# 註解\nKEY=secret-1\n", "DATA_DIR=/app\nKEY=old\n" + SERVER, "").returncode == 0
+    assert restarts() == 0
+
+
+def test_failed_restart_can_be_made_up_for(push, tmp_path):
+    """設定已經寫進去但重啟失敗：再跑一次時兩邊相同，仍然要能重啟。"""
+    go, env, restarts = push
+    docker = tmp_path / "bin/docker"
+    works = docker.read_text()
+    docker.write_text("#!/bin/sh\nexit 1\n")
+    r = go("KEY=secret-3\n", SERVER)
+    assert r.returncode == 1 and "再跑一次" in r.stderr and "secret-3" in env.read_text()
+    docker.write_text(works)
+    r = go("KEY=secret-3\n", None)
+    assert r.returncode == 0 and "相同" in r.stdout and restarts() == 1
+
+
+def test_difference_after_an_equals_sign_is_noticed(push):
+    go, _, _ = push
+    assert "  KEY\n" in go("KEY=secret-a=c\n", SERVER.replace("secret-1", "secret-a=b"), "n\n").stdout
+
+
+def test_settings_the_server_decides_are_kept(push):
+    go, env, _ = push
+    kept = "PUBLIC_URL=secret-cdn\n"
+    assert go("KEY=secret-3\nPUBLIC_URL=secret-local\n", SERVER + kept).returncode == 0
+    assert env.read_text() == "KEY=secret-3\nDOMAIN=example.invalid\n" + kept
+
+
+def test_exported_settings_are_compared_too(push):
+    go, env, _ = push
+    server = SERVER + "  export LOST=secret-2\n"
+    assert "  LOST\n" in go("KEY=secret-1\n", server).stderr
+    assert "  LOST\n" in go("KEY=secret-1\nexport LOST=secret-3\n", server).stdout and "secret-3" in env.read_text()
+
+
+def test_backup_target_can_come_from_the_local_env(push):
+    """deploy/remote.env 沒有 BACKUP_S3 時，照著錯誤訊息補進 .env 就能更新。"""
+    go, env, _ = push
+    server = SERVER + "BACKUP_S3=secret-2\n"
+    assert "  BACKUP_S3\n" in go("KEY=secret-3\n", server).stderr
+    assert go("KEY=secret-3\nBACKUP_S3=secret-2\n", server).returncode == 0 and "BACKUP_S3=secret-2" in env.read_text()
+
+
+def test_first_push_to_a_new_server(push):
+    go, env, _ = push
+    assert go("KEY=secret-1\n", None).returncode == 0 and "KEY=secret-1" in env.read_text()
+
+
+def test_unreadable_server_settings_stop_the_push(push, tmp_path):
+    go, env, restarts = push
+    (tmp_path / "bin/awk").write_text("#!/bin/sh\nexit 2\n")
+    (tmp_path / "bin/awk").chmod(0o755)
+    assert go("KEY=secret-3\n", SERVER).returncode != 0
+    assert env.read_text() == SERVER and restarts() == 0

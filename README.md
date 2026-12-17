@@ -146,7 +146,7 @@ uv run line-bot            # 讀 .env，連上 Discord / Telegram，HTTP 聽 POR
 ./deploy/health.sh [分鐘]      # 容器狀態與最近的 bot log；bot 不健康時失敗
 ./deploy/remote-backup.sh      # 立刻備份伺服器的 data/（bot 停幾秒）；remote-deploy.sh 會先跑，失敗就不部署
 ./deploy/remote-run.sh '指令'  # 在伺服器執行指令；--python 檔案.py 則在 bot 容器裡執行
-./deploy/push-env.sh           # 把本機 .env 更新到伺服器（S3 暫存 5 分鐘、寫入後即刪除）並重啟 bot
+./deploy/push-env.sh           # 把本機 .env 更新到伺服器並重啟 bot；先列出有差異的設定名稱，伺服器有而本機沒有時中止
 aws ssm start-session --profile "$AWS_PROFILE" --region "$AWS_REGION" --target "$INSTANCE_ID"   # 互動登入
 ```
 
