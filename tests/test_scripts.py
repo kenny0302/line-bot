@@ -331,6 +331,14 @@ def test_failed_restart_can_be_made_up_for(push, tmp_path):
     assert r.returncode == 0 and "相同" in r.stdout and restarts() == 1
 
 
+def test_bot_that_does_not_come_up_is_not_called_updated(push, tmp_path):
+    """容器建立成功，但 bot 用新設定起不來。"""
+    go, _, _ = push
+    write(tmp_path / "bin/docker", '#!/bin/sh\ncase "$*" in *--wait*) exit 1;; esac\n')
+    r = go("KEY=secret-3\n", SERVER)
+    assert r.returncode == 1 and "env-updated" not in r.stdout and "health.sh" in r.stderr
+
+
 def test_difference_after_an_equals_sign_is_noticed(push):
     go, _, _ = push
     assert "  KEY\n" in go("KEY=secret-a=c\n", SERVER.replace("secret-1", "secret-a=b"), "n\n").stdout

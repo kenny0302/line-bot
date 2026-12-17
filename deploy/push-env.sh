@@ -69,7 +69,7 @@ url=$(presign)
     "curl -fsSL -o /opt/line-bot/deploy/.env.new '$url'" \
     "grep -E '$prefix($server_only)=' /opt/line-bot/deploy/.env >> /opt/line-bot/deploy/.env.new 2>/dev/null || true" \
     "mv /opt/line-bot/deploy/.env.new /opt/line-bot/deploy/.env" \
-    "docker compose up -d --force-recreate bot >/dev/null 2>&1 && echo env-updated" || {
-    echo "沒有更新完成，bot 可能還在用舊設定。再跑一次 ./deploy/push-env.sh 並輸入 y" >&2
+    "docker compose up -d --force-recreate --wait --wait-timeout 120 bot >/dev/null 2>&1 && echo env-updated" || {
+    echo "沒有更新完成：bot 可能還在用舊設定，或用新設定起不來。用 ./deploy/health.sh 看原因，再跑一次 ./deploy/push-env.sh 並輸入 y" >&2
     exit 1
 }
