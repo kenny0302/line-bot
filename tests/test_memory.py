@@ -205,7 +205,7 @@ def test_index_name_changes_with_the_way_text_is_indexed():
 
 
 def test_image_bundles_the_model_in_use():
-    dockerfile = (Path(__file__).parent.parent / "Dockerfile").read_text()
+    dockerfile = (Path(__file__).parent.parent / "Dockerfile").read_text(encoding="utf-8")
     assert f"ARG EMBED_MODEL={zh_index.EMBED_MODEL}\n" in dockerfile
 
 

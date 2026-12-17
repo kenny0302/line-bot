@@ -28,7 +28,7 @@ PASSED, FAILED = 0, 1
 def copy_project(to: Path) -> None:
     """複製 git 管理的與還沒加入的檔案；被忽略的（.env、data、.venv）不複製。"""
     listed = subprocess.run(
-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], capture_output=True, text=True, check=True
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], capture_output=True, encoding="utf-8", check=True
     )
     for name in filter(None, listed.stdout.split("\0")):
         if Path(name).is_file():
@@ -39,10 +39,10 @@ def copy_project(to: Path) -> None:
 def run_tests(root: Path, args: list[str], timeout: float | None) -> tuple[int | None, str]:
     """回傳（pytest 結束碼，逾時是 None；最後一行輸出）。"""
     # PYTHONPATH 排在 .venv 裡指向原始目錄的路徑前面，測到的才是副本
-    env = {**os.environ, "PYTHONPATH": str(root / "src"), "PYTHONDONTWRITEBYTECODE": "1"}
+    env = {**os.environ, "PYTHONPATH": str(root / "src"), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8"}
     cmd = [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *args]
     try:
-        r = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, cwd=root, env=env, capture_output=True, encoding="utf-8", timeout=timeout)
     except subprocess.TimeoutExpired:
         return None, f"超過 {timeout:.0f} 秒"
     lines = (r.stdout.strip() or r.stderr.strip()).splitlines()
@@ -54,7 +54,8 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, help="每個 mutant 的秒數上限，預設是原始測試時間的 4 倍（至少 30 秒）")
     parser.add_argument("mutants")
     options, pytest_args = parser.parse_known_args()
-    source = sys.stdin.read() if options.mutants == "-" else Path(options.mutants).read_text()
+    # 交給 json 的是位元組：一律當 UTF-8 讀，不受系統預設編碼影響（Windows 中文版是 cp950）
+    source = sys.stdin.buffer.read() if options.mutants == "-" else Path(options.mutants).read_bytes()
     mutants: dict[str, list[list[str]]] = json.loads(source)
     pytest_args = pytest_args or ["tests"]
 
@@ -73,15 +74,15 @@ def main() -> int:
             originals: dict[Path, str] = {}
             for path, old, new in edits:
                 p = root / path
-                text = p.read_text()
+                text = p.read_text(encoding="utf-8")
                 originals.setdefault(p, text)
                 if text.count(old) != 1:
                     print(f"{name}: {path} 裡的原字串出現 {text.count(old)} 次，應為 1 次", file=sys.stderr)
                     return 2
-                p.write_text(text.replace(old, new))
+                p.write_text(text.replace(old, new), encoding="utf-8", newline="\n")
             code, last = run_tests(root, pytest_args, timeout)
             for p, text in originals.items():
-                p.write_text(text)
+                p.write_text(text, encoding="utf-8", newline="\n")
             verdict = {PASSED: "存活", FAILED: "抓到", None: "逾時"}.get(code, "無效")
             print(f"{verdict}  {name}  ({last})", flush=True)
             ok = ok and verdict == "抓到"

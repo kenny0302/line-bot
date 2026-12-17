@@ -1,0 +1,2 @@
+# 一律用 LF：Windows 的 git 預設會簽出成 CRLF，shell 腳本在 bash 和伺服器上就跑不起來
+* text=auto eol=lf

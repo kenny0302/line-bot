@@ -17,7 +17,7 @@ OWNED = {
 
 
 def calls(path: Path):
-    for node in ast.walk(ast.parse(path.read_text(), str(path))):
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), str(path))):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             yield node.func.attr, node.lineno
 
@@ -43,7 +43,7 @@ def test_model_output_is_converted_where_the_names_are_known():
         f"{path.relative_to(SRC.parent)}:{line} 直接呼叫模型的 {name}：寫成 story.py 的函式，用 to_traditional 轉換後再回傳"
         for path in SRC.rglob("*.py")
         if path.parent.name != "llm" and path.name not in ("story.py", "screenplay.py")
-        for function, name, line in scan(ast.parse(path.read_text(), str(path)))
+        for function, name, line in scan(ast.parse(path.read_text(encoding="utf-8"), str(path)))
         if (path.name, function) != ("bot.py", "_generate")
     ]
     assert not violations, "\n".join(violations)
