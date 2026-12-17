@@ -6,6 +6,9 @@ from dataclasses import dataclass, replace
 
 from .story import NPC_FIELDS, STORY_FIELDS, Beat, parse_script
 
+# 角色名 → 要補上的 voice、look、portrait
+type Traits = dict[str, dict[str, str]]
+
 
 def is_authored(npc: dict) -> bool:
     """作者撰寫的角色卡（description 全文），相對於 AI 生成的結構化欄位。"""
@@ -79,17 +82,29 @@ class Card:
     def with_npc(self, npc: dict) -> Card:
         return replace(self, cast=(*self.cast, npc))
 
-    def with_avatar(self, name: str, filename: str) -> Card:
-        return replace(self, cast=tuple({**npc, "avatar": filename} if npc["name"] == name else npc for npc in self.cast))
+    def with_fields(self, name: str, **fields: str) -> Card:
+        """改掉一個角色的欄位。"""
+        return replace(self, cast=tuple({**npc, **fields} if npc["name"] == name else npc for npc in self.cast))
 
     def voices(self) -> dict[str, str]:
         """角色名 → 朗讀用的聲音 ID；還沒選過的角色不在裡面。"""
         return {npc["name"]: npc["voice"] for npc in self.cast if npc.get("voice")}
 
-    def with_voices(self, casting: dict[str, str]) -> Card:
-        """補上聲音；已經有聲音的角色不變。"""
-        cast = ({"voice": casting[npc["name"]], **npc} if npc["name"] in casting else npc for npc in self.cast)
-        return replace(self, cast=tuple(cast))
+    def looks(self) -> dict[str, str]:
+        """角色名 → 固定的英文外觀；空字串表示還沒寫，或以立繪為準。"""
+        return {npc["name"]: npc.get("look", "") for npc in self.cast}
+
+    def portraits(self) -> dict[str, str]:
+        """角色名 → 立繪檔名；還沒有立繪的角色不在裡面。"""
+        return {npc["name"]: npc["portrait"] for npc in self.cast if npc.get("portrait")}
+
+    def with_traits(self, traits: Traits) -> Card:
+        """補上聲音、外觀、立繪；已經有的不變。"""
+
+        def fill(npc: dict) -> dict:
+            return npc | {k: v for k, v in traits.get(npc["name"], {}).items() if not npc.get(k)}
+
+        return replace(self, cast=tuple(fill(npc) for npc in self.cast))
 
     def opening_beats(self) -> list[Beat]:
         return parse_script(self.opening_scene, self.names())

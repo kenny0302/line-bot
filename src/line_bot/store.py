@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS messages (
     story_id INTEGER NOT NULL REFERENCES stories(id),
     role TEXT NOT NULL,
     text TEXT NOT NULL,
+    -- 把這則回覆拍成影片之後的場景（JSON）
+    stage TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS messages_story ON messages(story_id, id);
@@ -41,6 +43,10 @@ CREATE TABLE IF NOT EXISTS players (
     user_id TEXT NOT NULL,
     name TEXT NOT NULL,
     PRIMARY KEY (chat_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS videos (
+    day TEXT PRIMARY KEY,
+    made INTEGER NOT NULL
 );
 """
 
@@ -74,8 +80,13 @@ class StoryStore:
         ).fetchone()[0]
 
     def _upgrade(self) -> None:
-        columns = {row[1] for row in self._db.execute("PRAGMA table_info(stories)")}
-        if "memorized_upto" in columns:
+        def columns(table: str) -> set[str]:
+            return {row[1] for row in self._db.execute(f"PRAGMA table_info({table})")}
+
+        if "stage" not in columns("messages"):
+            with self._db:
+                self._db.execute("ALTER TABLE messages ADD COLUMN stage TEXT NOT NULL DEFAULT ''")
+        if "memorized_upto" in columns("stories"):
             return
         with self._db:
             self._db.execute("ALTER TABLE stories ADD COLUMN memorized_upto INTEGER NOT NULL DEFAULT 0")
@@ -112,6 +123,21 @@ class StoryStore:
         if card.opening_scene:
             self._insert_message(story_id, "assistant", card.opening_scene, now)
         return story_id
+
+    def claim_video(self, day: str, limit: int) -> bool:
+        """占用這一天的一支影片額度（所有聊天共用）；用完時回傳 False。"""
+        with self._lock, self._db:
+            claimed = self._db.execute(
+                "INSERT INTO videos (day, made) VALUES (?, 1) "
+                "ON CONFLICT (day) DO UPDATE SET made = made + 1 WHERE made < ?",
+                (day, limit),
+            )
+            return claimed.rowcount == 1
+
+    def release_video(self, day: str) -> None:
+        """這次沒有花錢拍影片：退回 claim_video 占用的額度。"""
+        with self._lock, self._db:
+            self._db.execute("UPDATE videos SET made = made - 1 WHERE day = ? AND made > 0", (day,))
 
     def start(self, chat_id: str, card: Card) -> Story:
         """開一個新故事並設為這個聊天空間進行中的故事；開場白算第一則訊息。"""
@@ -246,7 +272,7 @@ class StoryStore:
         """原地改寫一則訊息（重新生成的回覆），id 與順序不變。"""
         with self._lock, self._db:
             self._db.execute(
-                "UPDATE messages SET text = ?, created_at = ? WHERE id = ?", (text, time.time(), message_id)
+                "UPDATE messages SET text = ?, stage = '', created_at = ? WHERE id = ?", (text, time.time(), message_id)
             )
 
     def pending_memory(self) -> list[tuple[str, int]]:
@@ -262,6 +288,23 @@ class StoryStore:
         with self._lock, self._db:
             self._db.execute(
                 "UPDATE stories SET card = ? WHERE id = ?", (json.dumps(card.to_dict(), ensure_ascii=False), story_id)
+            )
+
+    def stage_before(self, story_id: int, message_id: int) -> dict | None:
+        """message_id 之前最後一次拍片的場景（JSON）；沒有時是 None。"""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT stage FROM messages WHERE story_id = ? AND id < ? AND stage != '' ORDER BY id DESC LIMIT 1",
+                (story_id, message_id),
+            ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def set_stage(self, message_id: int, text: str, stage: dict) -> None:
+        """記下把這則回覆拍成影片之後的場景；內容已經不是 text（被收回或換掉）時什麼都不做。"""
+        with self._lock, self._db:
+            self._db.execute(
+                "UPDATE messages SET stage = ? WHERE id = ? AND text = ?",
+                (json.dumps(stage, ensure_ascii=False), message_id, text),
             )
 
     def player_name(self, chat_id: str, user_id: str) -> str | None:

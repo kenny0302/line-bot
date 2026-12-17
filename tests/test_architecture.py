@@ -23,7 +23,10 @@ def calls(path: Path):
 
 
 def test_model_output_is_converted_where_the_names_are_known():
-    """Provider 回傳原文，直接拿去用會漏掉簡轉繁。story.py 的函式與 Bot._generate 會帶著名字轉換。"""
+    """Provider 回傳原文，直接拿去用會漏掉簡轉繁。story.py 的函式與 Bot._generate 會帶著名字轉換。
+
+    screenplay.py 的產出是英文與日文，不能轉。
+    """
 
     def scan(node: ast.AST, function: str | None = None):
         if isinstance(node, ast.FunctionDef):
@@ -39,7 +42,7 @@ def test_model_output_is_converted_where_the_names_are_known():
     violations = [
         f"{path.relative_to(SRC.parent)}:{line} 直接呼叫模型的 {name}：寫成 story.py 的函式，用 to_traditional 轉換後再回傳"
         for path in SRC.rglob("*.py")
-        if path.parent.name != "llm" and path.name != "story.py"
+        if path.parent.name != "llm" and path.name not in ("story.py", "screenplay.py")
         for function, name, line in scan(ast.parse(path.read_text(), str(path)))
         if (path.name, function) != ("bot.py", "_generate")
     ]

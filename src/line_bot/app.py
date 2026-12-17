@@ -39,7 +39,11 @@ def build_studio(s: Settings, provider: Provider) -> Studio | None:
         provider.for_background(None),
         image_model=s.image_model,
         sound_model=s.sound_model,
+        video_model=s.video_model,
         narrator_voice=s.sound_voice,
+        portrait_dir=s.data_dir / "portraits",
+        stage_dir=s.data_dir / "stages",
+        film_dir=s.data_dir / "films",
     )
 
 
@@ -57,6 +61,7 @@ def create_app(settings: Settings | None = None, bot: Bot | None = None) -> Fast
             max_context=s.llm_max_context,
             thinking=s.llm_thinking,
             max_parallel=s.llm_max_parallel,
+            fallback=s.llm_fallback_model,
         )
         stories = StoryStore(s.data_dir / "story.db")
         memory = build_memory(s)
@@ -70,10 +75,12 @@ def create_app(settings: Settings | None = None, bot: Bot | None = None) -> Fast
             memory=memory,
             chronicler=chronicler,
             window=window,
-            library=Library.load(s.content_dir, avatar_dir),
+            library=Library.load(s.content_dir, avatar_dir, s.data_dir / "portraits"),
             public_url=s.public_url,
             avatar_dir=avatar_dir,
+            portrait_dir=s.data_dir / "portraits",
             studio=build_studio(s, provider),
+            video_daily_limit=s.video_daily_limit,
         )
         chronicler.catch_up()
     @asynccontextmanager

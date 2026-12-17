@@ -1,4 +1,4 @@
-"""角色頭像：使用者提供的圖片轉成正方形 PNG；沒有圖的角色依名字產生幾何圖案頭像。"""
+"""角色的圖片。頭像：使用者提供的圖片轉成正方形 PNG；沒有圖的角色依名字產生幾何圖案頭像。"""
 
 import hashlib
 import io
@@ -13,21 +13,49 @@ FORMATS = ("PNG", "JPEG", "WEBP")
 MAX_PIXELS = 16_000_000
 
 
+# 立繪給繪圖模型參考：長邊縮到這個大小；短邊太小的繪圖模型不收
+PORTRAIT_SIZE, PORTRAIT_MIN = 1024, 256
+
+
 class ImageTooLarge(ValueError):
     """圖片的像素尺寸超過 MAX_PIXELS。"""
 
 
-def square_png(src: Path | bytes, out: Path) -> str:
-    """裁成置中正方形、縮到 256px、存成 PNG，回傳檔名。"""
-    out.parent.mkdir(parents=True, exist_ok=True)
+class ImageTooSmall(ValueError):
+    """立繪的短邊小於 PORTRAIT_MIN。"""
+
+
+def _open(src: Path | bytes) -> Image.Image:
     with Image.open(io.BytesIO(src) if isinstance(src, bytes) else src, formats=FORMATS) as im:
         # open 只讀檔頭，要在 convert 解出全部像素之前檢查
         if im.width * im.height > MAX_PIXELS:
             raise ImageTooLarge(f"{im.width}×{im.height} 超過 {MAX_PIXELS} 像素")
-        im = im.convert("RGBA")
-        side = min(im.size)
-        left, top = (im.width - side) // 2, (im.height - side) // 2
-        im.crop((left, top, left + side, top + side)).resize((SIZE, SIZE), Image.LANCZOS).save(out, "PNG", optimize=True)
+        return im.convert("RGBA")
+
+
+def square_png(src: Path | bytes, out: Path) -> str:
+    """裁成置中正方形、縮到 256px、存成 PNG，回傳檔名。"""
+    im = _open(src)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    side = min(im.size)
+    left, top = (im.width - side) // 2, (im.height - side) // 2
+    im.crop((left, top, left + side, top + side)).resize((SIZE, SIZE), Image.LANCZOS).save(out, "PNG", optimize=True)
+    return out.name
+
+
+def portrait_jpg(src: Path | bytes, out: Path) -> str:
+    """不裁切，長邊縮到 PORTRAIT_SIZE，透明的地方補成淺灰，存成 JPEG，回傳檔名。"""
+    im = _open(src)
+    im.thumbnail((PORTRAIT_SIZE, PORTRAIT_SIZE), Image.LANCZOS)
+    if min(im.size) < PORTRAIT_MIN:
+        raise ImageTooSmall(f"{im.width}×{im.height} 的短邊不到 {PORTRAIT_MIN} 像素")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    flat = Image.new("RGB", im.size, (224, 224, 224))
+    flat.paste(im, mask=im.getchannel("A"))
+    # 寫到一半中斷時不能留下壞掉的檔案，之後會以為立繪已經有了
+    part = out.with_suffix(".part")
+    flat.save(part, "JPEG", quality=92)
+    part.replace(out)
     return out.name
 
 

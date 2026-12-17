@@ -157,8 +157,11 @@ class ChannelSession[Place]:
             await self.platform.send_media(place, media, sent)
         except Exception:
             log.exception("%s send %s failed", self.platform.name, media.filename)
-            text = f"（{media.kind.value}做好了，但是傳不出去：請確認 bot 在這裡有傳送檔案的權限）"
+            again = "。修好後再打一次同樣的指令會直接重傳，不會重做" if media.resend else ""
+            text = f"（{media.kind.value}做好了，但是傳不出去：請確認 bot 在這裡有傳送檔案的權限{again}）"
             await self.platform.send(place, [Beat(None, text)], sent)
+        else:
+            media.delivered()
 
     def _same_turn(self, turn: Turn) -> list[_Shown]:
         return [s for s in self._shown if s.turn is turn or (turn.id is not None and s.turn.id == turn.id)]

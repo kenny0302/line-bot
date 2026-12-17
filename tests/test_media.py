@@ -1,12 +1,14 @@
-"""/image 與 /sound：把上一段回覆做成圖片或語音。"""
+"""/image、/sound 與 /video：把上一段回覆做成圖片、語音或影片。"""
 
 import asyncio
 import base64
+import io
 import json
 import threading
 
 import httpx
 import pytest
+from PIL import Image
 from support import fail_on, make_bot
 from test_discord import FakeUser
 from test_discord import make as make_discord
@@ -33,6 +35,7 @@ from line_bot.media import (
 from line_bot.session import ChannelSession
 from line_bot.store import StoryStore
 from line_bot.telegram_channel import Target, TelegramAPI
+from line_bot.turn import Cancelled, Turn
 
 KENNY = Player("1", "kenny")
 PNG, MP3 = b"\x89PNG...", b"ID3..."
@@ -41,18 +44,8 @@ RECENT = [
     Message("user", "kenny：早安"),
     Message("assistant", "[旁白] 夜深了。\n[公主] （轉過身）「哼。」"),
 ]
-PRINCESS = Card.from_dict({**CARD.to_dict(), "cast": [{"name": "公主", "description": "銀色長髮，傲嬌"}]})
-
-
-class Writer:
-    def __init__(self, reply="A silver-haired princess turns away at night."):
-        self.reply, self.prompts = reply, []
-
-    def chat(self, system, history):
-        self.prompts.append(history[-1].text)
-        if isinstance(self.reply, Exception):
-            raise self.reply
-        return self.reply
+LOOK = "a young woman with long silver hair and a white dress"
+PRINCESS = Card.from_dict({**CARD.to_dict(), "cast": [{"name": "公主", "description": "銀色長髮，傲嬌", "look": LOOK}]})
 
 
 class Director:
@@ -72,6 +65,45 @@ class Director:
 def directed(*lines):
     """lines 是每句的（日文、語氣、聲音編號）。"""
     return {"lines": [{"number": i, "text": t, "tone": tone, "voice": v} for i, (t, tone, v) in enumerate(lines, 1)]}
+
+
+def person(character, position="in the center", state="turns away, both hands empty"):
+    return {"character": character, "position": position, "state": state}
+
+
+PLACE = {"place": "a castle hall at night", "camera": "medium shot"}
+SCENE = PLACE | {"people": [person(1)]}
+
+
+class Kept:
+    """委託人的替身：把決定好的聲音、外觀、立繪補在設定上；claimed 是佔用了幾支影片。"""
+
+    def __init__(self, card, *, cancel_at=None):
+        self.card, self.claimed, self.cancel_at = card, 0, cancel_at
+        self.last = None
+
+    def keep(self, traits):
+        self.card = self.card.with_traits(traits)
+        return self.card
+
+    def check(self):
+        """第 cancel_at 次要花錢之前，玩家收回了指令。"""
+        if self.cancel_at is not None:
+            self.cancel_at -= 1
+            if self.cancel_at <= 0:
+                raise Cancelled()
+
+    def stage(self):
+        return self.last
+
+    def keep_stage(self, stage):
+        self.last = stage
+
+    def claim(self):
+        self.claimed += 1
+
+    def release(self):
+        self.claimed -= 1
 
 
 HMPH = directed(("ふん。", "haughty and clipped", 2))
@@ -95,27 +127,66 @@ class Service:
         return httpx.Response(200, content=MP3, headers={"content-type": "audio/mpeg"})
 
 
+@pytest.fixture(autouse=True)
+def portraits(tmp_path, monkeypatch):
+    """每個測試自己的立繪目錄；公主已經有立繪的檔案。"""
+    folder = tmp_path / "portraits"
+    folder.mkdir()
+    monkeypatch.setattr("test_media.PORTRAITS", folder)
+    return folder
+
+
+PORTRAITS = None
+
+
 def studio(service=None, writer=None, **kw):
-    models = {"image_model": "draw", "sound_model": "speak"} | kw
+    models = {"image_model": "draw", "sound_model": "speak", "portrait_dir": PORTRAITS, "stage_dir": PORTRAITS / "stages", "film_dir": PORTRAITS / "films"} | kw
     return Studio(
-        "https://openrouter.ai/api/v1", "key", writer or Writer(), transport=httpx.MockTransport(service or Service()), **models
+        "https://openrouter.ai/api/v1",
+        "key",
+        writer or Director(SCENE),
+        transport=httpx.MockTransport(service or Service()),
+        **models,
     )
 
 
-def test_picture_is_drawn_from_a_written_description():
-    service, writer = Service(), Writer()
-    media = studio(service, writer).picture(PRINCESS, RECENT)
+def read(made, card, recent):
+    """回傳（語音, 這次替角色決定的聲音）。"""
+    kept = Kept(card)
+    media = made.reading(card, recent, kept)
+    return media, {name: voice for name, voice in kept.card.voices().items() if name not in card.voices()}
+
+
+def jpg(size=(300, 400), color="red", kind="JPEG"):
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, kind)
+    return buf.getvalue()
+
+
+def url(data, kind="jpeg"):
+    return {"type": "image_url", "image_url": {"url": f"data:image/{kind};base64,{base64.b64encode(data).decode()}"}}
+
+
+def test_picture_is_drawn_from_the_portrait_and_a_written_scene():
+    service, director = Service(), Director(SCENE)
+    (PORTRAITS / "p.jpg").write_bytes(jpg())
+    card = PRINCESS.with_fields("公主", portrait="p.jpg")
+    media = studio(service, director).picture(card, RECENT, Kept(card))
     assert media == Media(MediaKind.IMAGE, PNG, "scene.png")
-    assert service.requests == [("/api/v1/images", {"model": "draw", "prompt": writer.reply}, "Bearer key")]
-    before, passage = writer.prompts[0].split("<這一段>")
-    # 要畫的只有最後一段，前面的對話是前文；外貌來自設定
+    [(path, body, key)] = service.requests
+    assert (path, body["model"], key) == ("/api/v1/images", "draw", "Bearer key")
+    assert body["input_references"] == [url(jpg())]
+    assert f"In the center: the person in reference image 1, {LOOK}." in body["prompt"]
+    assert "turns away" in body["prompt"] and "a castle hall at night" in body["prompt"]
+    before, passage = director.prompts[0].split("<這一段>")
+    # 要畫的只有最後一段，前面的對話是前文；外觀來自角色卡
     assert "夜深了" in passage and "夜深了" not in before
-    assert "早安" in before and "銀色長髮" in before
+    assert "早安" in before and f"1. 公主：{LOOK}" in passage
 
 
 def test_reading_mixes_a_chinese_narrator_with_a_japanese_character():
     service, director = Service(), Director(HMPH)
-    media, casting = studio(service, director).reading(PRINCESS, RECENT)
+    media, casting = read(studio(service, director), PRINCESS, RECENT)
     assert media == Media(MediaKind.SOUND, MP3, "scene.mp3")
     assert casting == {"公主": VOICES[1].id}
     body = {
@@ -134,13 +205,13 @@ def test_reading_mixes_a_chinese_narrator_with_a_japanese_character():
 
 def test_narrator_uses_the_configured_voice():
     service = Service()
-    studio(service, Director(HMPH), narrator_voice="teller").reading(PRINCESS, RECENT)
+    read(studio(service, Director(HMPH), narrator_voice="teller"), PRINCESS, RECENT)
     assert [turn["voice"] for turn in service.requests[0][1]["input"]] == ["teller", VOICES[1].id]
 
 
 def test_narration_alone_needs_no_translation():
     director = Director(HMPH)
-    _, casting = studio(writer=director).reading(PRINCESS, RECENT[:1])
+    _, casting = read(studio(writer=director), PRINCESS, RECENT[:1])
     assert casting == {} and director.prompts == []
 
 
@@ -165,9 +236,13 @@ SISTERS = Card.from_dict({**CARD.to_dict(), "cast": [{"name": n, "description": 
 BOTH = [Message("assistant", "[久遠] 「早。」\n[凜] 「哼。」\n[久遠] 「走吧。」")]
 
 
+def spoken(casting):
+    return {name: {"voice": voice} for name, voice in casting.items()}
+
+
 def voices_used(card, script):
     service = Service()
-    _, casting = studio(service, Director(script)).reading(card, BOTH)
+    _, casting = read(studio(service, Director(script)), card, BOTH)
     return [turn["voice"] for turn in service.requests[0][1]["input"]], casting
 
 
@@ -181,17 +256,17 @@ def test_each_character_keeps_one_voice_of_their_own():
     used, casting = voices_used(SISTERS, three(久遠=1, 凜=1, 久遠again=3))
     assert used == [first, second, first]
     # 存進故事之後，模型再選別的也不會變
-    again, changed = voices_used(SISTERS.with_voices(casting), three(久遠=3, 凜=3))
+    again, changed = voices_used(SISTERS.with_traits(spoken(casting)), three(久遠=3, 凜=3))
     assert again == used and changed == {}
 
 
 def test_saved_voice_wins_when_two_readings_chose_at_the_same_time():
-    card = SISTERS.with_voices({"久遠": "first"}).with_voices({"久遠": "second", "凜": "v"})
+    card = SISTERS.with_traits(spoken({"久遠": "first"})).with_traits(spoken({"久遠": "second", "凜": "v"}))
     assert card.voices() == {"久遠": "first", "凜": "v"}
 
 
 def test_new_speaker_avoids_the_voices_already_taken():
-    used, casting = voices_used(SISTERS.with_voices({"久遠": VOICES[2].id}), three(久遠=1, 凜=3))
+    used, casting = voices_used(SISTERS.with_traits(spoken({"久遠": VOICES[2].id})), three(久遠=1, 凜=3))
     assert used == [VOICES[2].id, VOICES[0].id, VOICES[2].id] and casting == {"凜": VOICES[0].id}
 
 
@@ -204,7 +279,7 @@ def test_unusable_choice_of_voice_still_gives_everyone_their_own(cast):
 def test_voice_is_shared_with_the_same_gender_when_all_are_taken():
     women = {f"女{i}": v.id for i, v in enumerate(VOICES) if v.gender == "女"}
     cast = [{"name": n, "description": "x"} for n in [*women, "久遠", "凜"]]
-    card = Card.from_dict({**CARD.to_dict(), "cast": cast}).with_voices(women)
+    card = Card.from_dict({**CARD.to_dict(), "cast": cast}).with_traits(spoken(women))
     _, casting = voices_used(card, three(久遠=2, 凜=7))
     assert casting == {"久遠": VOICES[1].id, "凜": VOICES[6].id}
 
@@ -222,12 +297,12 @@ def test_voice_is_shared_with_the_same_gender_when_all_are_taken():
 )
 def test_bad_translation_is_tried_again_and_never_spoken(bad):
     service = Service()
-    studio(service, Director(bad, HMPH)).reading(PRINCESS, RECENT)
+    read(studio(service, Director(bad, HMPH)), PRINCESS, RECENT)
     assert service.requests[0][1]["input"][1]["text"] == "ふん。"
 
     service = Service()
     with pytest.raises(MediaError, match="翻譯成功"):
-        studio(service, Director(bad)).reading(PRINCESS, RECENT)
+        read(studio(service, Director(bad)), PRINCESS, RECENT)
     assert service.requests == []
 
 
@@ -237,57 +312,59 @@ def test_lines_are_matched_by_order_when_the_model_misnumbers_them(numbers):
     for line, number in zip(script["lines"], numbers, strict=True):
         line["number"] = number
     service = Service()
-    studio(service, Director(script)).reading(SISTERS, BOTH)
+    read(studio(service, Director(script)), SISTERS, BOTH)
     assert [turn["text"] for turn in service.requests[0][1]["input"]] == ["おはよう。", "ふん。", "いこう。"]
 
 
 @pytest.mark.parametrize("count", [2, 4])
 def test_script_with_missing_or_extra_lines_is_not_spoken(count, caplog):
     with pytest.raises(MediaError, match="翻譯成功"):
-        studio(writer=Director(directed(*[("はい。", "", 1)] * count))).reading(SISTERS, BOTH)
+        read(studio(writer=Director(directed(*[("はい。", "", 1)] * count))), SISTERS, BOTH)
     assert f"要 3 句，拿到 {count} 句" in caplog.text
 
 
 def test_short_line_without_kana_is_accepted():
     service = Service()
-    studio(service, Director(directed(("大丈夫。", "calm", 1)))).reading(PRINCESS, RECENT)
+    read(studio(service, Director(directed(("大丈夫。", "calm", 1)))), PRINCESS, RECENT)
     assert service.requests[0][1]["input"][1]["text"] == "大丈夫。"
 
 
 def test_refused_translation_is_not_tried_again():
     director = Director(Refused("no"))
     with pytest.raises(MediaError, match="沒辦法唸"):
-        studio(writer=director).reading(PRINCESS, RECENT)
+        read(studio(writer=director), PRINCESS, RECENT)
     assert len(director.prompts) == 1
 
 
 def test_reply_with_nothing_to_read():
     with pytest.raises(MediaError, match="沒有可以唸"):
-        studio().reading(PRINCESS, [Message("assistant", "[旁白] ……")])
+        read(studio(), PRINCESS, [Message("assistant", "[旁白] ……")])
 
 
 @pytest.mark.parametrize(
     ("status", "reason"), [(402, "餘額不足"), (429, "免費次數"), (400, "內容被擋下"), (403, "內容被擋下"), (502, "稍後再試")]
 )
 def test_service_errors_are_explained_and_not_retried(status, reason):
-    for make, writer in ((Studio.picture, Writer()), (Studio.reading, Director(HMPH))):
+    (PORTRAITS / "p.jpg").write_bytes(jpg())
+    card = PRINCESS.with_fields("公主", portrait="p.jpg")
+    for make, writer in ((Studio.picture, Director(SCENE)), (Studio.reading, Director(HMPH))):
         service = Service(status=status)
         with pytest.raises(MediaError, match=reason):
-            make(studio(service, writer), PRINCESS, RECENT)
+            make(studio(service, writer), card, RECENT, Kept(card))
         assert len(service.requests) == 1
 
 
 def test_timeout_is_not_retried():
     service = Service(error=httpx.ReadTimeout("slow"))
     with pytest.raises(MediaError, match="稍後再試"):
-        studio(service).picture(PRINCESS, RECENT)
+        studio(service).picture(PRINCESS, RECENT, Kept(PRINCESS))
     assert len(service.requests) == 1
 
 
 @pytest.mark.parametrize("image", [{"b64_json": None}, {"url": "x"}, {"b64_json": "QQ==", "media_type": "image/svg+xml"}])
 def test_unusable_image_response_is_an_error(image):
     with pytest.raises(MediaError):
-        studio(Service(image=image)).picture(PRINCESS, RECENT)
+        studio(Service(image=image)).picture(PRINCESS, RECENT, Kept(PRINCESS))
 
 
 def test_speech_response_that_is_not_audio_is_an_error():
@@ -295,35 +372,171 @@ def test_speech_response_that_is_not_audio_is_an_error():
         return httpx.Response(200, json={"error": "no"})
 
     with pytest.raises(MediaError):
-        studio(service, Director(HMPH)).reading(PRINCESS, RECENT)
+        read(studio(service, Director(HMPH)), PRINCESS, RECENT)
 
 
-@pytest.mark.parametrize("reply", [Refused("no"), ConnectionError("down"), ""])
-def test_nothing_is_drawn_or_paid_for_without_a_description(reply):
+BAD_SCENES = [
+    ConnectionError("overloaded"),
+    {},
+    SCENE | {"place": ""},
+    SCENE | {"people": [person(2)]},
+    SCENE | {"people": [person("1")]},
+    SCENE | {"people": [person(1), person(1, "on the left")]},
+    SCENE | {"people": [person(1, state="公主 turns away")]},
+    SCENE | {"people": [person(1, position="")]},
+]
+
+
+@pytest.mark.parametrize("bad", BAD_SCENES)
+def test_bad_scene_is_written_again_and_never_paid_for(bad):
     service = Service()
-    with pytest.raises(MediaError):
-        studio(service, Writer(reply)).picture(PRINCESS, RECENT)
+    studio(service, Director(bad, SCENE), portrait_dir=ready()).picture(OWNED, RECENT, Kept(OWNED))
+    assert len(service.requests) == 1
+    service = Service()
+    with pytest.raises(MediaError, match="描述"):
+        studio(service, Director(bad), portrait_dir=ready()).picture(OWNED, RECENT, Kept(OWNED))
     assert service.requests == []
 
 
-@pytest.mark.parametrize("first", [ConnectionError("overloaded"), ""])
-def test_description_is_tried_again_before_giving_up(first):
-    class Flaky(Writer):
-        def chat(self, system, history):
-            self.reply = "A lighthouse." if self.prompts else first
-            return super().chat(system, history)
+def test_refused_scene_is_not_written_again():
+    director = Director(Refused("no"))
+    with pytest.raises(MediaError, match="沒辦法畫"):
+        studio(writer=director).picture(PRINCESS, RECENT, Kept(PRINCESS))
+    assert len(director.prompts) == 1
 
-    service = Service()
-    studio(service, Flaky()).picture(PRINCESS, RECENT)
-    assert [body["prompt"] for _, body, _ in service.requests] == ["A lighthouse."]
+
+# --- 固定的外觀與立繪 ---
+
+OWNED = PRINCESS.with_fields("公主", portrait="p.jpg")
+
+
+def ready():
+    (PORTRAITS / "p.jpg").write_bytes(jpg())
+    return PORTRAITS
+
+
+def looks(*texts):
+    return {"looks": [{"number": 9, "look": text} for text in texts]}
+
+
+NEW_CAST = Card.from_dict({**CARD.to_dict(), "cast": [{"name": n, "description": "x"} for n in ("久遠", "凜")]})
+BOTH_SCENE = PLACE | {"people": [person(2, "on the left"), person(1, "on the right"), person(0, "behind", "An old man")]}
+
+
+class Painter(Service):
+    """每張圖的顏色都不同，看得出哪張是哪張；第 fail_at 張畫不出來。"""
+
+    def __init__(self, fail_at=None):
+        super().__init__()
+        self.fail_at = fail_at
+
+    def __call__(self, request):
+        self.status = 402 if len(self.requests) + 1 == self.fail_at else 200
+        color = (len(self.requests) * 40, 0, 0)
+        self.image = {"b64_json": base64.b64encode(jpg(color=color, kind="PNG")).decode(), "media_type": "image/png"}
+        return super().__call__(request)
+
+
+def test_looks_and_portraits_are_decided_once_and_reused():
+    service, director = Painter(), Director(looks("a tall woman", "a short girl."), BOTH_SCENE)
+    kept = Kept(NEW_CAST)
+    studio(service, director).picture(NEW_CAST, RECENT, kept)
+    assert kept.card.looks() == {"久遠": "a tall woman", "凜": "a short girl"}
+    assert "<要寫的角色>\n1. 久遠\n2. 凜\n</要寫的角色>" in director.prompts[0]
+    first, second, scene = (body for _, body, _ in service.requests)
+    # 先照出場順序各畫一張立繪，再把立繪當成參考圖；不在名單上的人沒有立繪
+    assert "a short girl" in first["prompt"] and "a tall woman" in second["prompt"]
+    files = [(PORTRAITS / kept.card.portraits()[name]).read_bytes() for name in ("凜", "久遠")]
+    assert files[0] != files[1] and scene["input_references"] == [url(f) for f in files]
+    assert "On the left: the person in reference image 1, a short girl." in scene["prompt"]
+    assert "On the right: the person in reference image 2, a tall woman." in scene["prompt"]
+    assert "Behind: An old man" in scene["prompt"]
+
+    service = Painter()
+    studio(service, Director(BOTH_SCENE)).picture(kept.card, RECENT, kept)
+    assert [body["input_references"] for _, body, _ in service.requests] == [scene["input_references"]]
+
+
+def test_portrait_already_paid_for_is_kept_when_a_later_step_fails():
+    kept = Kept(NEW_CAST)
+    with pytest.raises(MediaError, match="餘額"):
+        studio(Painter(fail_at=2), Director(looks("a", "b"), BOTH_SCENE)).picture(NEW_CAST, RECENT, kept)
+    assert list(kept.card.portraits()) == ["凜"]
+    service = Painter()
+    studio(service, Director(BOTH_SCENE)).picture(kept.card, RECENT, kept)
+    assert len(service.requests) == 2
+
+
+def test_portrait_saved_by_another_command_meanwhile_wins():
+    (PORTRAITS / "other.jpg").write_bytes(jpg(color="blue"))
+
+    class Race(Kept):
+        def keep(self, traits):
+            self.card = self.card.with_fields("公主", portrait="other.jpg")
+            return super().keep(traits)
+
+    service = Painter()
+    studio(service).picture(PRINCESS, RECENT, Race(PRINCESS))
+    assert service.requests[-1][1]["input_references"] == [url(jpg(color="blue"))]
+
+
+def test_lost_portrait_is_drawn_again_under_the_same_name():
+    service, kept = Painter(), Kept(OWNED)
+    studio(service).picture(OWNED, RECENT, kept)
+    assert len(service.requests) == 2 and (PORTRAITS / "p.jpg").exists() and kept.card.portraits() == {"公主": "p.jpg"}
+
+
+def test_uploaded_portrait_needs_no_written_look():
+    card = OWNED.with_fields("公主", look="")
+    service, director = Service(), Director(SCENE)
+    studio(service, director, portrait_dir=ready()).picture(card, RECENT, Kept(card))
+    assert len(director.prompts) == 1 and "1. 公主：（外觀以立繪為準）" in director.prompts[0]
+    assert "the person in reference image 1. Keep the face" in service.requests[0][1]["prompt"]
+
+
+@pytest.mark.parametrize("bad", [ConnectionError("x"), {}, looks("a"), looks("a", ""), looks("a", "高個子"), looks("a", None)])
+def test_bad_looks_are_written_again_and_never_kept(bad):
+    kept = Kept(NEW_CAST)
+    studio(Painter(), Director(bad, looks("a", "b"), BOTH_SCENE)).picture(NEW_CAST, RECENT, kept)
+    assert kept.card.looks() == {"久遠": "a", "凜": "b"}
+    service, kept = Service(), Kept(NEW_CAST)
+    with pytest.raises(MediaError, match="外觀"):
+        studio(service, Director(bad)).picture(NEW_CAST, RECENT, kept)
+    assert service.requests == [] and kept.card == NEW_CAST
+
+
+def test_portrait_that_is_not_an_image_is_not_kept():
+    kept = Kept(PRINCESS)
+    with pytest.raises(MediaError):
+        studio(Service()).picture(PRINCESS, RECENT, kept)
+    assert kept.card == PRINCESS and list(PORTRAITS.iterdir()) == []
 
 
 def test_each_model_is_enabled_separately():
     service = Service()
     with pytest.raises(MediaError, match="IMAGE_MODEL"):
-        studio(service, image_model=None).picture(PRINCESS, RECENT)
+        studio(service, image_model=None).picture(PRINCESS, RECENT, Kept(PRINCESS))
     with pytest.raises(MediaError, match="SOUND_MODEL"):
-        studio(service, sound_model=None).reading(PRINCESS, RECENT)
+        read(studio(service, sound_model=None), PRINCESS, RECENT)
+    assert service.requests == []
+
+
+def test_unexpected_trouble_is_still_told_to_the_player(monkeypatch):
+    def broken(lines):
+        raise KeyError("bug")
+
+    made = studio(writer=Director(HMPH))
+    monkeypatch.setattr(made._service, "speak", broken)
+    with pytest.raises(MediaError, match="語音沒有做出來"):
+        read(made, PRINCESS, RECENT)
+
+
+@pytest.mark.parametrize(("make", "writer"), [(Studio.picture, SCENE), (Studio.reading, HMPH)])
+def test_command_taken_back_before_paying_costs_nothing(make, writer):
+    (PORTRAITS / "p.jpg").write_bytes(jpg())
+    card, service = PRINCESS.with_fields("公主", portrait="p.jpg"), Service()
+    with pytest.raises(Cancelled):
+        make(studio(service, Director(writer)), card, RECENT, Kept(card, cancel_at=1))
     assert service.requests == []
 
 
@@ -337,10 +550,12 @@ class FakeStudio:
         self.hold, self.error, self.casting = False, None, {}
         self.started, self.release = threading.Event(), threading.Event()
 
-    def make(self, kind, recent):
+    def make(self, kind, recent, keep):
         self.started.set()
         if self.hold:
             assert self.release.wait(5)
+        if self.casting:
+            keep(spoken(self.casting))
         if self.error:
             raise self.error
         return Media(kind, recent[-1].text.encode(), "scene")
@@ -349,8 +564,9 @@ class FakeStudio:
 @pytest.fixture
 def fake(monkeypatch):
     made = FakeStudio()
-    monkeypatch.setattr(Studio, "picture", lambda self, card, recent: made.make(MediaKind.IMAGE, recent))
-    monkeypatch.setattr(Studio, "reading", lambda self, card, recent: (made.make(MediaKind.SOUND, recent), made.casting))
+    monkeypatch.setattr(Studio, "picture", lambda self, card, recent, commission: made.make(MediaKind.IMAGE, recent, commission.keep))
+    monkeypatch.setattr(Studio, "reading", lambda self, card, recent, commission: made.make(MediaKind.SOUND, recent, commission.keep))
+    monkeypatch.setattr(Studio, "film", lambda self, card, recent, commission: made.make(MediaKind.VIDEO, recent, commission.keep))
     return made
 
 
@@ -488,6 +704,15 @@ def test_player_is_told_when_the_file_cannot_be_sent(room):
     assert "傳不出去" in room.say("/image")[-1]
 
 
+@pytest.mark.parametrize("command", ["/image", "/video"])
+def test_command_taken_back_while_waiting_for_the_reply_is_never_made(room, command):
+    room.say("早安")
+    turn = Turn()
+    turn.cancel()
+    assert room.bot.respond(command, "c", turn=turn).kind is Kind.CANCELLED
+    assert not room.studio.started.is_set()
+
+
 def test_without_a_story_a_reply_or_a_studio(tmp_path, fake):
     bot = make_bot(Numbered(), StoryStore(tmp_path / "s.db"), studio=studio())
     assert bot.respond("/image", "c").beats[0].text == NO_STORY
@@ -511,12 +736,12 @@ def test_telegram_uploads_photo_and_voice_to_the_topic():
     api = TelegramAPI("token", transport=httpx.MockTransport(server))
 
     async def run():
-        for field in ("photo", "voice"):
+        for field in ("photo", "voice", "video"):
             file = ("scene.x", b"DATA")
             await api.call("send", files={field: file}, **Target(42, 9, False).params())
 
     asyncio.run(run())
-    for (_, content_type, body), field in zip(seen, ("photo", "voice"), strict=True):
+    for (_, content_type, body), field in zip(seen, ("photo", "voice", "video"), strict=True):
         assert content_type.startswith("multipart/form-data")
         assert f'name="{field}"; filename="scene.x"'.encode() in body and b"DATA" in body
         assert b'name="chat_id"\r\n\r\n42\r\n' in body and b'name="message_thread_id"\r\n\r\n9\r\n' in body
@@ -529,18 +754,19 @@ def test_telegram_sends_media_and_undo_deletes_it(tmp_path, fake):
 
     async def with_ids(method, **params):
         result = await call(method, **params)
-        return {"message_id": {"sendPhoto": 901, "sendVoice": 902}[method]} if method in ("sendPhoto", "sendVoice") else result
+        ids = {"sendPhoto": 901, "sendVoice": 902, "sendVideo": 903}
+        return {"message_id": ids[method]} if method in ids else result
 
     api.call = with_ids
 
     async def run():
-        for text in ("/play s", "早安", "/image", "/sound", "/undo"):
+        for text in ("/play s", "早安", "/image", "/sound", "/video", "/undo"):
             await ch.handle(PRIVATE, text, TELEGRAM_KENNY)
 
     asyncio.run(run())
     uploads = [(m, list(p["files"])) for m, p in api.calls if "files" in p]
-    assert uploads == [("sendPhoto", ["photo"]), ("sendVoice", ["voice"])]
-    assert {901, 902} <= {i for p in api.deleted for i in p["message_ids"]}
+    assert uploads == [("sendPhoto", ["photo"]), ("sendVoice", ["voice"]), ("sendVideo", ["video"])]
+    assert {901, 902, 903} <= {i for p in api.deleted for i in p["message_ids"]}
 
 
 def test_discord_sends_media_as_a_file(tmp_path, fake):
@@ -562,6 +788,54 @@ def test_discord_sends_media_as_a_file(tmp_path, fake):
 
     asyncio.run(run())
     assert files == [("scene", "[久遠] 開場".encode())]
+
+
+def test_voice_command_lists_and_changes_voices(room):
+    bot = room.bot
+    listed = bot.respond("/voice", "c").beats[0].text
+    assert "公主：還沒選" in listed and f"1. {VOICES[0].gender}，{VOICES[0].description}" in listed
+    assert "已更新" in bot.respond("/voice 公主 3", "c").beats[0].text
+    assert bot.stories.active("c").card.voices() == {"公主": VOICES[2].id}
+    assert "公主：3" in bot.respond("/voice", "c").beats[0].text
+    custom = "0123456789abcdef" * 2
+    bot.respond(f"/voice 公主 {custom}", "c")
+    assert f"公主：{custom}" in bot.respond("/voice", "c").beats[0].text
+    for wrong, why in (("公主 8", "沒有「8」"), ("公主 0", "沒有「0」"), ("路人 1", "沒有「路人」")):
+        assert why in bot.respond(f"/voice {wrong}", "c").beats[0].text
+    assert bot.stories.active("c").card.voices() == {"公主": custom}
+    assert bot.respond("/voice", "nowhere").beats[0].text == NO_STORY
+
+
+def test_uploaded_portrait_replaces_the_written_look(room):
+    bot = room.bot
+    bot.portrait_dir = PORTRAITS
+    story = bot.stories.active("c")
+    bot.stories.update_card(story.id, story.card.with_traits({"公主": {"look": "old", "portrait": "old.jpg"}}))
+    assert bot.set_portrait("c", "公主", jpg((3000, 1500), kind="PNG")) == "已更新「公主」的立繪"
+    card = bot.stories.active("c").card
+    assert card.looks() == {"公主": ""} and card.portraits()["公主"].startswith(f"story{story.id}-")
+    with Image.open(PORTRAITS / card.portraits()["公主"]) as im:
+        assert (im.format, im.size) == ("JPEG", (1024, 512))
+    assert "短邊" in bot.set_portrait("c", "公主", jpg((2000, 300)))
+    assert "無法讀取" in bot.set_portrait("c", "公主", b"x")
+    assert "沒有「路人」" in bot.set_portrait("c", "路人", jpg())
+    assert bot.stories.active("c").card == card
+
+
+def test_discord_portrait_command_takes_an_attached_image(tmp_path):
+    dc, ch = make_discord(tmp_path)
+    dc.bot.portrait_dir = PORTRAITS
+    dc.bot.stories.start("discord:42", CARD)
+
+    class Upload:
+        content_type, size = "image/jpeg", 10
+
+        async def read(self):
+            return jpg()
+
+    asyncio.run(dc.picture("portrait", ch, "公主", [Upload()], FakeUser()))
+    assert list(dc.bot.stories.active("discord:42").card.portraits()) == ["公主"]
+    assert {o.name for o in dc.tree.get_command("portrait").parameters} == {"name", "image"}
 
 
 # --- 設定 ---
@@ -599,8 +873,8 @@ def test_media_settings_reach_the_studio(env):
 
     class Provider:
         def for_background(self, model):
-            return Writer()
+            return Director(SCENE)
 
     made = build_studio(Settings.from_env(), Provider())
     with pytest.raises(MediaError, match="IMAGE_MODEL"):
-        made.picture(PRINCESS, RECENT)
+        made.picture(PRINCESS, RECENT, Kept(PRINCESS))

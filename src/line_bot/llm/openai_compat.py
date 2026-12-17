@@ -47,6 +47,8 @@ class Limiter:
 
 
 BODY_TOKENS = 2048
+# context 至少這麼大，才放寬背景工作的輸出上限
+ROOMY = 32768
 # 推理與正文共用 max_tokens：開啟思考時把上限加大，正文才保有 BODY_TOKENS。
 # 實測同一段劇情，中等強度約用 150～1300 個推理 token，不指定強度的模型可到 3700。
 REASONING_TOKENS = {"off": 0, "low": 512, "medium": 2048, "high": 6144}
@@ -76,24 +78,41 @@ def _with_low_reasoning(kwargs: dict) -> dict:
 
 
 def reasoning_fallback(create: Callable) -> Callable:
-    """有些 OpenRouter 模型不允許關閉推理（400 Reasoning is mandatory）：改用最低強度重送，之後都沿用。
+    """有些 OpenRouter 模型不允許關閉推理（400 Reasoning is mandatory）：改用最低強度重送，之後這個模型都沿用。
 
     不處理的話，這類模型會把輸出額度全花在思考上，正文是空的。
     """
-    low = False
+    low: set[str] = set()
 
     def call(*args, **kwargs):
-        nonlocal low
-        if low and kwargs.get("extra_body"):
+        model = kwargs.get("model")
+        if model in low and kwargs.get("extra_body"):
             kwargs = _with_low_reasoning(kwargs)
         try:
             return create(*args, **kwargs)
         except openai.BadRequestError as e:
-            if low or not kwargs.get("extra_body") or "reasoning is mandatory" not in str(e).lower():
+            if model in low or not kwargs.get("extra_body") or "reasoning is mandatory" not in str(e).lower():
                 raise
             log.warning("模型不允許關閉推理，改用最低推理強度")
-            low = True
+            low.add(model)
             return create(*args, **_with_low_reasoning(kwargs))
+
+    return call
+
+
+def model_fallback(create: Callable, fallback: str) -> Callable:
+    """主模型過載或被限流時，這一次馬上改用 fallback；下一次仍先試主模型。
+
+    不用 OpenRouter 的 models 參數：實測免費模型有空時，它也幾乎都直接選付費的那個。
+    """
+
+    def call(**kwargs):
+        try:
+            return create(**kwargs)
+        except (openai.RateLimitError, openai.InternalServerError) as e:
+            # fallback 通常要付費，要看得出用了幾次
+            log.info("%s 無法使用（%s），這次改用 %s", kwargs["model"], e.status_code, fallback)
+            return create(**{**kwargs, "model": fallback})
 
     return call
 
@@ -138,6 +157,7 @@ class OpenAICompat:
         max_tokens: int = BODY_TOKENS,
         thinking: str = DEFAULT_THINKING,
         limiter: Limiter | None = None,
+        fallback: str | None = None,
     ):
         if thinking not in THINKING_LEVELS:
             raise ValueError(f"thinking 必須是 {' / '.join(THINKING_LEVELS)}，收到 {thinking!r}")
@@ -149,8 +169,11 @@ class OpenAICompat:
         self.max_tokens = max_tokens + REASONING_TOKENS[thinking]
         self.input_budget = max_context - self.max_tokens - REASONING_TOKENS["low"] if max_context else None
         self._extra = thinking_body(thinking, base_url)
+        self._fallback = fallback
         # 每次呼叫才取 self._client，測試可以換掉 client
         self._complete = reasoning_fallback(lambda **kwargs: self._client.chat.completions.create(**kwargs))
+        if fallback:
+            self._complete = model_fallback(self._complete, fallback)
         self.limiter = limiter or Limiter(None)
 
     def _warn_empty(self, finish_reason: str | None) -> None:
@@ -223,6 +246,9 @@ class OpenAICompat:
             self._api_key,
             model or self.model,
             max_context=self._max_context,
+            # 影片的分鏡比一段劇情長；context 很小的服務要把空間留給輸入
+            max_tokens=BODY_TOKENS * (1 if self._max_context and self._max_context < ROOMY else 3),
             thinking="off",
             limiter=self.limiter,
+            fallback=self._fallback,
         )

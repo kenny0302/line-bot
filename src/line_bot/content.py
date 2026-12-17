@@ -1,12 +1,13 @@
 """作者撰寫的角色庫與劇本（content/characters/*.yaml、content/scenarios/*.yaml）。"""
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
 
-from .avatars import square_png
+from .avatars import portrait_jpg, square_png
 from .card import Card
 
 log = logging.getLogger(__name__)
@@ -21,6 +22,9 @@ class Character:
     examples: list[str] = field(default_factory=list)
     opening: str = ""
     avatar: str = ""  # 處理後的 PNG 檔名（相對於 avatar 目錄），空字串表示沒有頭像
+    voice: str = ""  # Fish Audio 的聲音 ID
+    look: str = ""  # 固定的英文外觀
+    portrait: str = ""  # 處理後的立繪檔名（相對於 portrait 目錄）
 
     def to_npc(self) -> dict:
         return {
@@ -30,6 +34,9 @@ class Character:
             "description": self.description,
             "examples": list(self.examples),
             "avatar": self.avatar,
+            "voice": self.voice,
+            "look": self.look,
+            "portrait": self.portrait,
         }
 
 
@@ -63,11 +70,10 @@ def _examples(v) -> list[str]:
     return [_text(x) for x in v] if isinstance(v, list) else [_text(v)]
 
 
-def _avatar(src: Path, out_dir: Path, char_id: str) -> str:
-    out = out_dir / f"{char_id}.png"
+def _picture(src: Path, out: Path, convert: Callable[[Path, Path], str]) -> str:
     if out.exists() and out.stat().st_mtime >= src.stat().st_mtime:
         return out.name
-    return square_png(src, out)
+    return convert(src, out)
 
 
 def _yaml_files(d: Path) -> list[Path]:
@@ -87,15 +93,17 @@ class Library:
         self.scenarios = scenarios
 
     @classmethod
-    def load(cls, content_dir: Path, avatar_dir: Path) -> "Library":
+    def load(cls, content_dir: Path, avatar_dir: Path, portrait_dir: Path) -> "Library":
         characters: dict[str, Character] = {}
         for path in _yaml_files(content_dir / "characters"):
             try:
                 raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
                 cid = path.stem
-                avatar = ""
+                avatar = portrait = ""
                 if raw.get("avatar"):
-                    avatar = _avatar((path.parent / raw["avatar"]).resolve(), avatar_dir, cid)
+                    avatar = _picture((path.parent / raw["avatar"]).resolve(), avatar_dir / f"{cid}.png", square_png)
+                if raw.get("portrait"):
+                    portrait = _picture((path.parent / raw["portrait"]).resolve(), portrait_dir / f"{cid}.jpg", portrait_jpg)
                 characters[cid] = Character(
                     id=cid,
                     name=_text(raw["name"]),
@@ -105,6 +113,9 @@ class Library:
                     examples=_examples(raw.get("examples")),
                     opening=_text(raw.get("opening")),
                     avatar=avatar,
+                    voice=_text(raw.get("voice")),
+                    look=_text(raw.get("look")),
+                    portrait=portrait,
                 )
             except Exception:
                 log.exception("load character %s failed", path)

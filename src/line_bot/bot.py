@@ -6,19 +6,29 @@ import threading
 from collections import defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from itertools import zip_longest
 from pathlib import Path
 
 from . import story as st
-from .avatars import MAX_PIXELS, ImageTooLarge, identicon, square_png
-from .card import Card
+from .avatars import (
+    MAX_PIXELS,
+    PORTRAIT_MIN,
+    ImageTooLarge,
+    ImageTooSmall,
+    identicon,
+    portrait_jpg,
+    square_png,
+)
+from .card import Card, Traits
 from .chronicle import Chronicler
 from .content import Library
 from .llm import Message, Provider, Refused
-from .media import Media, MediaError, Studio
+from .media import VOICES, Commission, Media, MediaError, Studio, find_voice
 from .memory import LongTermMemory
+from .screenplay import FILM_BEFORE, Stage
 from .store import Story, StoryStore
 from .story import Beat
 from .turn import Cancelled, Turn
@@ -27,11 +37,14 @@ from .zh import to_traditional, traditional_stream
 
 log = logging.getLogger(__name__)
 
+# 影片的每日額度在台灣時間午夜重新計算
+TAIWAN = timezone(timedelta(hours=8))
+
 NO_STORY = "還沒有進行中的故事。用 /list 挑選劇本，或用「/new 構想」讓 AI 創作，例如：\n/new 我是迷路的旅人，森林裡住著傲嬌魔女和她的使魔黑貓"
 
 NO_RETRY = "沒有可以重新生成的回覆：要先有一輪對話（開場白不能重新生成）"
 NO_UNDO = "沒有可以收回的對話：開場白、以及已經整理進前情提要的對話不能收回"
-NO_REPLY = "還沒有可以做成圖片或語音的回覆"
+NO_REPLY = "還沒有可以做成圖片、語音或影片的回覆"
 # /restart 會刪資料，要明確輸入其中一個字才執行
 RESTART_WORDS = ("確定", "confirm", "yes")
 
@@ -67,7 +80,7 @@ class Kind(Enum):
     NOTICE = "notice"  # 指令回覆或開場白，不會被 /retry 取代
     FAILED = "failed"  # 這輪沒有完成（中斷、拒絕、錯誤），故事沒有改變；串流中已送出的段落不算數
     CANCELLED = "cancelled"  # 這輪在完成前被玩家收回，故事沒有改變；玩家那句和已送出的段落都收回
-    MEDIA = "media"  # 最後一段回覆的圖片或語音；屬於 turn 那一輪，那一輪被收回或取代時一起收回
+    MEDIA = "media"  # 最後一段回覆的圖片、語音或影片；屬於 turn 那一輪，那一輪被收回或取代時一起收回
     UNDONE = "undone"  # 收回了 turn 那一輪：玩家那句和它的回覆都收回
 
 
@@ -136,8 +149,68 @@ def merge_ranked(results: list[list[str]], limit: int) -> list[str]:
     return list(dict.fromkeys(ranked))[:limit]
 
 
+def unknown_character(name: str, card: Card) -> str:
+    return f"這個故事沒有「{name}」，目前角色：{'、'.join(card.names())}"
+
+
+def voice_menu(card: Card) -> str:
+    numbers = {v.id: str(i) for i, v in enumerate(VOICES, 1)}
+    chosen = card.voices()
+    cast = [f"- {name}：{numbers.get(chosen[name], chosen[name]) if name in chosen else '還沒選，第一次開口時自動決定'}" for name in card.names()]
+    voices = [f"{i}. {v.gender}，{v.description}" for i, v in enumerate(VOICES, 1)]
+    return "\n".join([*cast, "", "可以選的聲音：", *voices, "", "用「/voice 角色 編號」更換，也可以填 Fish Audio 的聲音 ID"])
+
+
 class _Interrupted(Exception):
     """串流中途失敗且已送出部分段落。"""
+
+
+class _Command:
+    """Studio 的委託人（media.Commission）：一次 /image、/sound 或 /video。"""
+
+    def __init__(self, bot: "Bot", story: Story, turn: Turn, reply_id: int, reply: Message):
+        self._bot, self._story, self._turn = bot, story, turn
+        self._reply_id, self._reply = reply_id, reply
+        self._card = story.card
+        self._day = ""
+
+    def keep(self, traits: Traits) -> Card:
+        # 製作期間設定可能被 /addnpc、/avatar、/voice 改過：補在最新的設定上。故事已經刪掉時只用在這一次
+        stories = self._bot.stories
+        with self._bot._locks[self._story.chat_id]:
+            latest = stories.get(self._story.id)
+            self._card = (latest.card if latest else self._card).with_traits(traits)
+            if latest:
+                stories.update_card(self._story.id, self._card)
+        return self._card
+
+    def check(self) -> None:
+        if self._turn.cancelled or self.stale():
+            raise Cancelled()
+
+    def stale(self) -> bool:
+        """那段回覆已經被 /undo、/retry 或 /restart 收回或換掉了。"""
+        return self._bot.stories.before(self._story.id, self._reply_id + 1, 1) != [self._reply]
+
+    def stage(self) -> Stage | None:
+        if not (saved := self._bot.stories.stage_before(self._story.id, self._reply_id)):
+            return None
+        try:
+            return Stage.load(saved)
+        except (KeyError, TypeError):
+            log.warning("saved stage has another format", exc_info=True)
+            return None
+
+    def keep_stage(self, stage: Stage) -> None:
+        self._bot.stories.set_stage(self._reply_id, self._reply.text, asdict(stage))
+
+    def claim(self) -> None:
+        self._day, limit = datetime.now(TAIWAN).date().isoformat(), self._bot.video_daily_limit
+        if not self._bot.stories.claim_video(self._day, limit):
+            raise MediaError(f"今天的影片額度用完了（每天 {limit} 支），明天再試")
+
+    def release(self) -> None:
+        self._bot.stories.release_video(self._day)
 
 
 class Bot:
@@ -151,7 +224,9 @@ class Bot:
         library: Library | None = None,
         public_url: str = "",
         avatar_dir: Path | None = None,
+        portrait_dir: Path | None = None,
         studio: Studio | None = None,
+        video_daily_limit: int = 10,
     ):
         self.llm = llm
         self.stories = stories
@@ -161,9 +236,13 @@ class Bot:
         # 頭像網址前綴（https），Discord 要能從外部取得圖片
         self.public_url = public_url.rstrip("/")
         self.avatar_dir = avatar_dir
+        # 立繪只給繪圖模型參考，不對外公開
+        self.portrait_dir = portrait_dir
         self.window = window
-        # 做圖片與語音；None 表示沒有開啟
+        # 做圖片、語音與影片；None 表示沒有開啟
         self.studio = studio
+        # 每天最多做幾段影片，所有聊天共用
+        self.video_daily_limit = video_daily_limit
         self._locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
         # 每個聊天空間等待中與生成中的各輪（舊到新），以及最近一句沒有得到回覆的話
         self._open: defaultdict[str, list[Turn]] = defaultdict(list)
@@ -254,23 +333,60 @@ class Bot:
 
     def set_avatar(self, chat_id: str, name: str, image: bytes) -> str:
         """替目前故事的角色換頭像（只影響這個故事）。"""
-        if not self.avatar_dir:
-            return "伺服器沒有設定頭像目錄"
+        return self._set_image(chat_id, name, image, "頭像", self.avatar_dir, lambda f: {"avatar": f}, square_png, "png")
+
+    def set_portrait(self, chat_id: str, name: str, image: bytes) -> str:
+        """替目前故事的角色換立繪（只影響這個故事）。原本的外觀描述可能和新的圖不同，一併清掉，改以圖為準。"""
+        fields = lambda f: {"portrait": f, "look": ""}  # noqa: E731
+        return self._set_image(chat_id, name, image, "立繪", self.portrait_dir, fields, portrait_jpg, "jpg")
+
+    def _set_image(
+        self,
+        chat_id: str,
+        name: str,
+        image: bytes,
+        label: str,
+        folder: Path | None,
+        fields: Callable[[str], dict[str, str]],
+        convert: Callable[[bytes, Path], str],
+        extension: str,
+    ) -> str:
+        if not folder:
+            return f"伺服器沒有設定{label}目錄"
         with self._locks[chat_id]:
             s = self.stories.active(chat_id)
             if not s:
                 return NO_STORY
             if name not in s.card.names():
-                return f"這個故事沒有「{name}」，目前角色：{'、'.join(s.card.names())}"
-            filename = f"story{s.id}-{hashlib.sha256(image).hexdigest()[:12]}.png"
+                return unknown_character(name, s.card)
+            filename = f"story{s.id}-{hashlib.sha256(image).hexdigest()[:12]}.{extension}"
             try:
-                square_png(image, self.avatar_dir / filename)
+                convert(image, folder / filename)
             except ImageTooLarge:
                 return f"圖片尺寸太大，請縮到 {MAX_PIXELS // 1_000_000} 百萬像素以內（例如 4000×4000）"
+            except ImageTooSmall:
+                return f"圖片太小或太細長，短邊至少要 {PORTRAIT_MIN} 像素"
             except Exception:
                 return "無法讀取這張圖片，請改用 PNG、JPG 或 WebP"
-            self.stories.update_card(s.id, s.card.with_avatar(name, filename))
-        return f"已更新「{name}」的頭像"
+            self.stories.update_card(s.id, s.card.with_fields(name, **fields(filename)))
+        return f"已更新「{name}」的{label}"
+
+    def set_voice(self, chat_id: str, arg: str) -> str:
+        """「角色 編號」或「角色 Fish 聲音 ID」；沒有參數時列出目前的聲音。"""
+        with self._locks[chat_id]:
+            s = self.stories.active(chat_id)
+            if not s:
+                return NO_STORY
+            name, _, key = (part.strip() for part in arg.rpartition(" "))
+            if not name:
+                return f"《{s.title}》的聲音\n{voice_menu(s.card)}"
+            if name not in s.card.names():
+                return unknown_character(name, s.card)
+            voice = find_voice(key)
+            if not voice:
+                return f"沒有「{key}」這個聲音\n{voice_menu(s.card)}"
+            self.stories.update_card(s.id, s.card.with_fields(name, voice=voice))
+        return f"已更新「{name}」的聲音，下一次 /sound、/video 開始使用"
 
     def add_npc(self, chat_id: str, idea: str) -> str:
         if not idea:
@@ -463,44 +579,39 @@ class Bot:
         return Reply([sys("（已收回上一輪，故事回到那句話之前）")], Kind.UNDONE, Turn(user_id))
 
     def depict(
-        self, chat_id: str, make: Callable[[Story, list[Message]], Media], turn: Turn | None = None
+        self,
+        chat_id: str,
+        make: Callable[[Studio], Callable[[Card, list[Message], Commission], Media]],
+        turn: Turn | None = None,
     ) -> Reply:
-        """把最後一段回覆做成圖片或語音（make 是 _picture 或 _reading）。對話不會改變。"""
+        """把最後一段回覆做成圖片、語音或影片（make 選出 Studio 的 picture、reading 或 film）。對話不會改變。"""
         turn = turn or Turn()
         if not self.studio:
-            return notice("這個 bot 沒有開啟圖片與語音功能（IMAGE_MODEL、SOUND_MODEL 沒有設定）")
+            return notice("這個 bot 沒有開啟圖片、語音與影片功能（IMAGE_MODEL、SOUND_MODEL、VIDEO_MODEL 沒有設定）")
         # 還在生成的那一輪寫完才知道最後一段是什麼；做圖要幾十秒，期間不佔著鎖，故事可以繼續
         with self._locks[chat_id]:
             s, rows = self.stories.active_with_recent(chat_id)
+            # 不受前情提要影響：兩次 /video 之間舊對話被摘要掉時，仍然認得出是同一支影片
+            recent = self.stories.before(s.id, rows[-1][0] + 1, FILM_BEFORE + 1) if rows else []
+        if turn.cancelled:
+            return Reply([], Kind.CANCELLED)
         if not s:
             return notice(NO_STORY)
         if not rows or rows[-1][1].role != "assistant":
             return notice(NO_REPLY)
-        reply_id, reply = rows[-1]
+        command = _Command(self, s, turn, *rows[-1])
         try:
-            media = make(s, [m for _, m in rows])
+            media = make(self.studio)(s.card, recent, command)
+        except Cancelled:
+            return Reply([], Kind.CANCELLED)
         except MediaError as e:
             return notice(f"（{e}）")
         with self._locks[chat_id]:
-            # 做的期間那段回覆被 /undo 或 /retry 換掉了
-            stale = self.stories.before(s.id, reply_id + 1, 1) != [reply]
-            if not turn.settle() or stale:
+            if command.stale() or not turn.settle():
                 return Reply([], Kind.CANCELLED)
             if last := last_turn(rows):
                 turn.id = last[0][0]
         return Reply([], Kind.MEDIA, turn, media)
-
-    def _picture(self, s: Story, recent: list[Message]) -> Media:
-        return self.studio.picture(s.card, recent)
-
-    def _reading(self, s: Story, recent: list[Message]) -> Media:
-        media, casting = self.studio.reading(s.card, recent)
-        if casting:
-            # 製作期間設定可能被 /addnpc、/avatar 改過：補在最新的設定上
-            with self._locks[s.chat_id]:
-                if latest := self.stories.get(s.id):
-                    self.stories.update_card(s.id, latest.card.with_voices(casting))
-        return media
 
     def _recall(self, s, queries: list[str]) -> tuple[list[str], list[str]]:
         """回傳（相關記憶、相關章節紀錄）；搜尋失敗就當作沒有，不擋對話。"""
@@ -597,15 +708,21 @@ COMMANDS: dict[str, Command] = {
         ),
         Command(
             "image",
-            lambda b, r: b.depict(r.chat_id, b._picture, r.turn),
+            lambda b, r: b.depict(r.chat_id, lambda studio: studio.picture, r.turn),
             "把上一段回覆畫成圖片",
             "把上一段回覆畫成圖片",
         ),
         Command(
             "sound",
-            lambda b, r: b.depict(r.chat_id, b._reading, r.turn),
+            lambda b, r: b.depict(r.chat_id, lambda studio: studio.reading, r.turn),
             "把上一段回覆唸出來（對白是日文）",
             "把上一段回覆唸出來：旁白唸中文，角色用各自的聲音唸日文",
+        ),
+        Command(
+            "video",
+            lambda b, r: b.depict(r.chat_id, lambda studio: studio.film, r.turn),
+            "把上一段回覆拍成動畫（你的視角）",
+            "把上一段回覆拍成動畫：你的視角，角色用日文說出每一句對白，附中文字幕；要等幾分鐘，每天有次數上限",
         ),
         # 選單裡沒有參數：點下去只會看到確認說明，要再輸入「/restart 確定」才會刪
         Command(
@@ -624,6 +741,20 @@ COMMANDS: dict[str, Command] = {
             help="換角色頭像（僅 Discord）",
             arg="角色名（附圖片）",
             platforms=frozenset({"discord"}),
+        ),
+        Command(
+            "portrait",
+            None,
+            help="換角色立繪，/image 與 /video 會照著畫（僅 Discord）",
+            arg="角色名（附圖片）",
+            platforms=frozenset({"discord"}),
+        ),
+        Command(
+            "voice",
+            lambda b, r: notice(b.set_voice(r.chat_id, r.arg)),
+            "查看或更換角色的聲音",
+            "查看角色的聲音；「/voice 角色 編號」更換",
+            arg="角色與編號",
         ),
         Command(
             "name",

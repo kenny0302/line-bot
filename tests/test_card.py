@@ -19,7 +19,7 @@ def test_intro_is_the_same_shape_for_every_start():
 def test_cast_edits_return_a_new_card():
     with_bard = CARD.with_npc({"name": "詩人"})
     assert with_bard.names() == ["公主", "宰相", "詩人"] and CARD.names() == ["公主", "宰相"]
-    assert CARD.with_avatar("宰相", "a.png").avatars() == {"公主": "", "宰相": "a.png"}
+    assert CARD.with_fields("宰相", avatar="a.png").avatars() == {"公主": "", "宰相": "a.png"}
 
 
 def test_opening_beats_and_player_view():

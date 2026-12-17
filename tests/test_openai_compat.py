@@ -335,3 +335,123 @@ def test_thinking_still_gives_the_reader_a_chance_to_stop():
     from line_bot.llm.openai_compat import without_thinking
 
     assert list(without_thinking(["", "<think>", "嗯", "</think>好"])) == ["", "", "", "好"]
+
+
+# --- 備援模型 ---
+
+FREE, PAID = "glm:free", "glm"
+
+
+def unavailable(status):
+    import httpx
+    import openai as oa
+
+    response = httpx.Response(status, request=httpx.Request("POST", OPENROUTER), json={})
+    return (oa.RateLimitError if status == 429 else oa.InternalServerError)("overloaded", response=response, body=None)
+
+
+@pytest.mark.parametrize("status", [429, 503, 529])
+def test_fallback_answers_at_once_only_when_the_main_model_is_unavailable(status, caplog, monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from line_bot.llm import openai_compat
+
+    monkeypatch.setattr(openai_compat.time, "sleep", lambda seconds: pytest.fail("不用等"))
+    busy = [True, False]
+
+    def answer(kwargs):
+        if kwargs["extra_body"] == {"reasoning": {"enabled": False}}:
+            raise bad_request(MANDATORY)
+        if kwargs["model"] == FREE and busy.pop(0):
+            raise unavailable(status)
+        return NS(choices=[choice(kwargs["model"])])
+
+    p = llm.create("openai_compat", FREE, "k", base_url=OPENROUTER, thinking="high", fallback=PAID).for_background(None)
+    p._client, sent = fake_client(answer)
+    with caplog.at_level("INFO", logger="line_bot.llm.openai_compat"):
+        assert p.chat("sys", [Message("user", "hi")]) == PAID
+    # 用了要付費的模型，log 看得出來
+    assert f"這次改用 {PAID}" in caplog.text
+    # 下一次仍先用主模型
+    assert p.chat("sys", [Message("user", "hi")]) == FREE
+    assert [c["model"] for c in sent.calls] == [FREE, FREE, PAID, PAID, FREE]
+
+
+def test_both_models_busy_waits_and_starts_over(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from line_bot.llm import openai_compat
+
+    waits, answers = [], [unavailable(429), unavailable(429), NS(choices=[choice("嗨", None)])]
+    monkeypatch.setattr(openai_compat.time, "sleep", waits.append)
+
+    def answer(kwargs):
+        result = answers.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return [result]
+
+    p = llm.create("openai_compat", FREE, "k", base_url=OPENROUTER, fallback=PAID)
+    p._client, sent = fake_client(answer)
+    assert "".join(p.stream("sys", [Message("user", "hi")])) == "嗨"
+    assert [c["model"] for c in sent.calls] == [FREE, PAID, FREE] and len(waits) == 1
+
+
+def test_fallback_does_not_hide_a_request_the_service_rejects():
+    import openai as oa
+
+    p = llm.create("openai_compat", FREE, "k", base_url=OPENROUTER, fallback=PAID)
+
+    def answer(kwargs):
+        raise bad_request("context too long")
+
+    p._client, sent = fake_client(answer)
+    with pytest.raises(oa.BadRequestError):
+        p.chat("sys", [Message("user", "hi")])
+    assert [c["model"] for c in sent.calls] == [FREE]
+
+
+def test_background_output_has_room_for_a_storyboard_when_the_context_allows():
+    def room(context):
+        return llm.create("openai_compat", "m", "k", base_url=OPENROUTER, max_context=context).for_background(None).max_tokens
+
+    assert room(None) == room(128000) == 3 * room(12288)
+
+
+def test_app_passes_the_fallback_to_the_provider(monkeypatch, tmp_path):
+    from line_bot import app
+    from line_bot.config import Settings
+
+    class Created(Exception):
+        pass
+
+    def create(*args, **kwargs):
+        raise Created(kwargs["fallback"])
+
+    monkeypatch.setattr(app.llm, "create", create)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+    monkeypatch.setenv("LLM_BASE_URL", OPENROUTER)
+    monkeypatch.setenv("LLM_FALLBACK_MODEL", PAID)
+    with pytest.raises(Created, match=PAID):
+        app.create_app(Settings.from_env())
+
+
+def test_low_reasoning_is_remembered_for_each_model():
+    """只有備援模型不允許關閉推理：主模型之後仍然關閉。"""
+    from types import SimpleNamespace as NS
+
+    busy = [True, False]
+
+    def answer(kwargs):
+        if kwargs["model"] == FREE and busy.pop(0):
+            raise unavailable(429)
+        if kwargs["model"] == PAID and kwargs["extra_body"] == {"reasoning": {"enabled": False}}:
+            raise bad_request(MANDATORY)
+        return NS(choices=[choice("ok")])
+
+    p = llm.create("openai_compat", FREE, "k", base_url=OPENROUTER, thinking="off", fallback=PAID)
+    p._client, sent = fake_client(answer)
+    for _ in range(2):
+        p.chat("sys", [Message("user", "hi")])
+    assert [c["model"] for c in sent.calls] == [FREE, PAID, PAID, FREE]
+    assert sent.calls[-1]["extra_body"] == {"reasoning": {"enabled": False}}

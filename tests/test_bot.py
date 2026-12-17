@@ -9,6 +9,7 @@ from support import make_bot as build_bot
 from line_bot import story as st
 from line_bot.app import create_app
 from line_bot.bot import CONTINUE, HELP_TEXT, NO_STORY
+from line_bot.card import Card
 from line_bot.config import Settings
 from line_bot.llm import Refused
 from line_bot.memory import NullMemory
@@ -502,3 +503,17 @@ def test_restart_fills_in_a_missing_card_title(db):
     store = StoryStore(db)
     new = store.restart(store.get(1))
     assert new.title == "未命名" and new.card.intro("重新開始").startswith("《未命名》")
+
+
+def test_story_database_from_before_stages_is_upgraded(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    story = StoryStore(path).start("c", Card.from_dict(CARD))
+    with sqlite3.connect(path) as db:
+        db.execute("ALTER TABLE messages DROP COLUMN stage")
+    store = StoryStore(path)
+    [(reply_id, reply)] = store.active_with_recent("c")[1]
+    assert store.stage_before(story.id, reply_id + 1) is None and store.active("c").card == story.card
+    store.set_stage(reply_id, reply.text, {"place": "a hall"})
+    assert StoryStore(path).stage_before(story.id, reply_id + 1) == {"place": "a hall"}

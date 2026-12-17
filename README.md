@@ -17,11 +17,13 @@ Discord / Telegram 沈浸式小說 bot。AI 擔任導演與旁白、同時扮演
 | `/restart` | 目前的故事用同一份設定從頭開始，並刪除舊的對話、前情提要與長期記憶。會先顯示確認說明，輸入 `/restart 確定` 才執行。想保留舊進度就改用 `/play`／`/new` 另開一個 |
 | `/retry` | 對上一段回覆不滿意時重新生成：玩家那句不變，新回覆成功才取代舊的。新回覆送完後會收回舊的那幾則訊息（bot 沒重啟過；Telegram 限 48 小時內），中斷時則收回送到一半的新段落、保留舊的 |
 | `/undo` | 收回你剛才那句話和它的回覆，故事回到那句話之前；可以連續往回收，直到開場白或已經整理進前情提要的對話。還在生成時直接中斷，不記錄。在 Discord 直接刪除自己最後那則訊息，效果相同（Telegram 不會通知 bot，只能用指令）。bot 的訊息一定收回（bot 沒重啟過；Telegram 限 48 小時內）；你的那則訊息，Discord 要有 Manage Messages 權限、私訊裡只能自己刪，Telegram 群組要 bot 是管理員 |
-| `/image`、`/sound` | 把上一段回覆畫成圖片 / 唸出來（見「圖片與語音」）。那一輪之後被 `/undo` 或 `/retry` 時，圖片與語音一起收回 |
+| `/image`、`/sound`、`/video` | 把上一段回覆畫成圖片 / 唸出來 / 拍成短片（見「圖片、語音與影片」）。那一輪之後被 `/undo` 或 `/retry` 時一起收回 |
 | `/recap` | 前情提要 |
 | `/memory` | 這個故事記住的事 |
 | `/stories`、`/switch 編號` | 列出 / 切換故事 |
 | `/avatar 角色 圖片` | 替目前故事的角色換頭像（也可傳圖並打 `/avatar 角色名`；僅 Discord） |
+| `/portrait 角色 圖片` | 替目前故事的角色換立繪，`/image`、`/video` 會照著畫（用法同 `/avatar`；僅 Discord） |
+| `/voice 角色 編號` | 替目前故事的角色換聲音，也可以填 Fish Audio 的聲音 ID；只打 `/voice` 會列出目前的聲音與編號 |
 | `/name 名字` | 你在這個頻道故事裡的名字（預設是平台上的顯示名稱；`/name 重設` 改回） |
 | `/me` | 你在該平台的名稱與 ID（僅 Telegram；Discord 的 `/me` 是內建指令，不會傳到 bot） |
 | 其他文字 | 你在故事中的行動或對白；`@角色名 …` 對特定角色說話；`（OOC: …）` 場外對話 |
@@ -35,7 +37,7 @@ Discord / Telegram 沈浸式小說 bot。AI 擔任導演與旁白、同時扮演
 - 斜線指令以伺服器為單位同步，bot 加入伺服器後立即可用。
 - Developer Portal 需開啟 **Message Content Intent**（沒開時每 60 秒重試，開了自動連上）。
 - 限制使用者：預設任何能私訊 bot、或把 bot 邀進自己伺服器的人都能用（花的是你的 LLM 額度）。設 `DISCORD_ALLOWED_USERS`（使用者 ID：在設定開啟開發者模式，再對使用者按右鍵複製）或 `DISCORD_ALLOWED_GUILDS`（伺服器 ID），逗號分隔，之後只有名單內的使用者、或名單內伺服器裡的人能用；私訊只看使用者名單。名單外的人私訊會收到拒絕訊息與自己的 ID，在伺服器裡則不回應。兩個都留空表示不限制。另外建議在 Developer Portal → Bot 關閉 **Public Bot**，別人就無法邀請這個 bot。
-- 邀請權限：View Channels、Send Messages、Send Messages in Threads、Embed Links、Read Message History、Manage Webhooks、Manage Messages（`/undo` 收回玩家的訊息用）、Attach Files（`/image`、`/sound` 用）（`permissions=275414903808`，scope `bot applications.commands`）。
+- 邀請權限：View Channels、Send Messages、Send Messages in Threads、Embed Links、Read Message History、Manage Webhooks、Manage Messages（`/undo` 收回玩家的訊息用）、Attach Files（`/image`、`/sound`、`/video` 用）（`permissions=275414903808`，scope `bot applications.commands`）。
 
 ## Telegram
 
@@ -106,20 +108,28 @@ uv run line-bot            # 讀 .env，連上 Discord / Telegram，HTTP 聽 POR
 `src/line_bot/llm/__init__.py` 定義 `Provider`（`chat`、`stream`、`structured`）。內建：
 
 - `claude`（預設 `claude-opus-5-5`，`LLM_EFFORT` 預設 `medium`）
-- `openai_compat`：ArliAI、OpenRouter、NovelAI、vLLM 等，設 `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`；`LLM_MAX_CONTEXT` 是模型的 context 大小，越小就越早把舊對話併入前情提要；`LLM_MAX_PARALLEL` 限制並行請求（主對話與背景整理共用、超限自動重試）；推理模型的思考強度用 `LLM_THINKING` 設定（`off`／`low`／`medium`／`high`，預設 `medium`；OpenRouter 可分強度，vLLM 系只有開關；記憶抽取固定關閉）。
+- `openai_compat`：ArliAI、OpenRouter、NovelAI、vLLM 等，設 `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`；`LLM_MAX_CONTEXT` 是模型的 context 大小，越小就越早把舊對話併入前情提要；`LLM_FALLBACK_MODEL` 是同一家服務的備援模型，每次先用 `LLM_MODEL`，過載或被限流時那一次才改用它，可以讓免費模型塞車時改用付費的；`LLM_MAX_PARALLEL` 限制並行請求（主對話與背景整理共用、超限自動重試）；推理模型的思考強度用 `LLM_THINKING` 設定（`off`／`low`／`medium`／`high`，預設 `medium`；OpenRouter 可分強度，vLLM 系只有開關；記憶抽取固定關閉）。
 
 模型寫出的簡體字會自動轉成繁體，陣容與玩家的名字維持原本的寫法。
 
 主對話、記憶抽取、前情提要走同一家服務商（避免另一家的內容政策擋掉對話紀錄）；記憶抽取可用 `MEMORY_LLM_MODEL` 改用較便宜的模型。
 
-## 圖片與語音
+## 圖片、語音與影片
 
-`/image`、`/sound` 使用 OpenRouter 的繪圖與語音模型，和主對話共用 `LLM_BASE_URL`、`LLM_API_KEY`，所以主對話也要用 OpenRouter。各自設了模型才開啟：
+`/image`、`/sound`、`/video` 使用 OpenRouter 的繪圖、語音與影片模型，和主對話共用 `LLM_BASE_URL`、`LLM_API_KEY`，所以主對話也要用 OpenRouter。各自設了模型才開啟：
 
-- `IMAGE_MODEL`：先由主對話的模型把那段劇情寫成英文畫面描述（會參考角色外貌），再交給繪圖模型。畫面固定是適合所有年齡的內容。OpenRouter 的繪圖模型都要付費，每次 `/image` 收一張的錢。
-- `SOUND_MODEL`：只支援 Fish Audio 的模型（`fish-audio/…`）。旁白用中文唸敘述與動作；對白由主對話的模型翻成日文，並依角色性格與當下情境決定每句的語氣，再用各角色自己的聲音唸。聊天室裡的文字不變。角色第一次開口時從 `media.py` 的 `VOICES`（3 女 4 男，日文聲音）選定聲音，存在故事的設定裡，之後固定不變。`SOUND_VOICE` 是旁白的聲音，留空用 Fish 官方的雨薇（台灣口音女聲）。每次 `/sound` 用一次主對話的模型與一次語音模型；`:free` 的模型共用每天的次數。
+- `IMAGE_MODEL`：先由主對話的模型寫好分鏡，再連同角色的立繪交給繪圖模型，所以要選能吃參考圖、支援 16:9 的模型（例如 `black-forest-labs/flux-3-1-image`，每張 $0.0075 起；Recraft V4.1 不行）。畫面固定是適合所有年齡的內容。OpenRouter 的繪圖模型都要付費，每次 `/image` 收一張的錢。
+- `SOUND_MODEL`：只支援 Fish Audio 的模型（`fish-audio/…`）。旁白用中文唸敘述與動作；對白由主對話的模型翻成日文，並依角色性格與當下情境決定每句的語氣，再用各角色自己的聲音唸。聊天室裡的文字不變。角色檔沒有指定 `voice` 時，第一次開口從 `media.py` 的 `VOICES`（3 女 4 男，日文聲音）選定聲音，存在故事的設定裡，之後固定不變。`SOUND_VOICE` 是旁白的聲音，留空用 Fish 官方的雨薇（台灣口音女聲）。每次 `/sound` 用一次主對話的模型與一次語音模型；`:free` 的模型共用每天的次數。
 
-這兩個功能會把劇情內容傳給該模型的廠商，和主對話的廠商不同。
+  角色的長相由 `look`（一句固定的英文外觀）與立繪固定下來：角色檔沒寫時，第一次用到才由主對話的模型寫好外觀、由繪圖模型畫一張立繪（各收一張圖的錢），存在故事的設定裡，之後每次都用同一份。立繪放在 `data/portraits/`，不對外公開。
+- `VIDEO_MODEL`：玩家視角的動畫，要先設好 `IMAGE_MODEL` 與 `SOUND_MODEL`。保留回覆裡的每一句對白；敘述不唸出來，由角色的表情與肢體演。
+  - 做法：主對話的模型把對白翻成日文並寫好分鏡，`SOUND_MODEL` 錄好每一句。同一個人連著說的話拍成一段（最長 15 秒），換人說話就換下一段，最後接成一支。每段影片先由影片模型讓角色說同樣的話，再用 ffmpeg（`imageio-ffmpeg` 附的）逐句對齊、換成錄好的聲音、加上繁體中文字幕，所以聲音和 `/sound` 相同，原本的環境音會一起被換掉。整段沒有對白時拍 5 秒，保留影片模型的聲音。
+  - 連貫：分鏡會先讀前面的對話，定下地點和每個人的位置，再畫一張全部的人都在場的定場圖，每段的開頭圖都照它改。劇情裡有人走動或坐下時，會在那一段演出來，下一段從那段的最後一格接下去，所以要等那段拍好才開始。場景跟著拍過的那段回覆記在故事裡：之後的 `/video` 還在同一個地方時，沿用同一個房間和座位；回覆被 `/undo`、`/retry` 或 `/restart` 收回時，它的場景也一起忘掉。定場圖放在 `data/stages/`，不對外公開。
+  - 費用：`x-ai/grok-imagine-video-1.5-lite` 每秒約 $0.02，每段另加開頭圖約 $0.02，每支再加最多一張定場圖；對白一分鐘的回覆約 $1.4。最長 150 秒，超過時不拍也不收費。`VIDEO_DAILY_LIMIT` 限制所有聊天每天合計的支數，預設 10。
+  - 做好的部分留在 `data/films/` 兩天：中途失敗時，對同一段回覆再打一次 `/video` 只會補做剩下的；拍好但傳不到聊天室時，再打一次會直接重傳。每日額度只算有送出影片請求的那幾次。
+  - 拍到一半時，那段回覆被 `/undo`、`/retry` 或 `/restart` 收回，或在 Discord 刪掉打出來的 `/video`，還沒送出的付費請求就不會再送。
+
+這些功能會把劇情內容傳給該模型的廠商，和主對話的廠商不同。
 
 ## 部署到雲端 VM
 

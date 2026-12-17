@@ -51,7 +51,7 @@ def content(tmp_path):
 
 @pytest.fixture
 def lib(content, tmp_path):
-    return Library.load(content, tmp_path / "avatars")
+    return Library.load(content, tmp_path / "avatars", tmp_path / "portraits")
 
 
 def test_library_loads_scenarios_and_avatars(lib, tmp_path):
@@ -103,13 +103,32 @@ def test_icons(bot):
     assert bot.icons("c") == {}
 
 
+def test_character_file_fixes_voice_look_and_portrait(tmp_path):
+    folder = tmp_path / "content" / "characters"
+    folder.mkdir(parents=True)
+    Image.new("RGB", (600, 900), "red").save(folder / "full.png")
+    write(folder / "a.yaml", {
+        "name": "甲", "description": "x", "opening": "嗨", "voice": "v1", "look": "a tall man", "portrait": "full.png",
+    })
+    write(folder / "b.yaml", {"name": "乙", "description": "x", "opening": "嗨"})
+    lib = Library.load(tmp_path / "content", tmp_path / "avatars", tmp_path / "portraits")
+    card = lib.find("a").to_card()
+    assert (card.voices(), card.looks(), card.portraits()) == ({"甲": "v1"}, {"甲": "a tall man"}, {"甲": "a.jpg"})
+    with Image.open(tmp_path / "portraits" / "a.jpg") as im:
+        assert im.size == (600, 900)
+    # 沒寫的之後才決定，決定後補得上
+    blank = lib.find("b").to_card()
+    assert (blank.voices(), blank.looks(), blank.portraits()) == ({}, {"乙": ""}, {})
+    assert blank.with_traits({"乙": {"voice": "v2", "look": "short"}}).looks() == {"乙": "short"}
+
+
 def test_avatar_endpoint(content, tmp_path):
     settings = Settings(
         llm_provider="claude",
         llm_model=None, llm_api_key=None, llm_effort=None, history_turns=10, memory_enabled=False,
         memory_llm_model=None, data_dir=tmp_path, content_dir=content,
     )
-    Library.load(content, tmp_path / "avatars")
+    Library.load(content, tmp_path / "avatars", tmp_path / "portraits")
 
     class Dummy:
         def handle(self, ev):

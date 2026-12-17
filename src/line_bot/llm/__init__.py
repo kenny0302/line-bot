@@ -51,6 +51,7 @@ def create(
     max_context: int | None = None,
     thinking: str = DEFAULT_THINKING,
     max_parallel: int | None = None,
+    fallback: str | None = None,
 ) -> Provider:
     match provider:
         case "claude":
@@ -63,7 +64,13 @@ def create(
             if not (base_url and api_key and model):
                 raise ValueError("openai_compat 需要 LLM_BASE_URL、LLM_API_KEY、LLM_MODEL")
             return OpenAICompat(
-                base_url, api_key, model, max_context=max_context, thinking=thinking, limiter=Limiter(max_parallel)
+                base_url,
+                api_key,
+                model,
+                max_context=max_context,
+                thinking=thinking,
+                limiter=Limiter(max_parallel),
+                fallback=fallback,
             )
         case _:
             raise ValueError(f"unknown LLM provider: {provider!r}")

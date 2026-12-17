@@ -241,7 +241,7 @@ def test_allowlist_refuses_stranger_in_dm_with_their_id(tmp_path):
     async def run():
         await dc.handle(ch, "/play s", Stranger())
         await dc.handle(ch, "早安", Stranger())
-        await dc.avatar(ch, "凜", [], Stranger())
+        await dc.picture("avatar", ch, "凜", [], Stranger())
 
     asyncio.run(run())
     assert len(ch.log) == 3
@@ -255,7 +255,7 @@ def test_allowlist_ignores_stranger_in_guild(tmp_path):
 
     async def run():
         await dc.handle(ch, "/play s", Stranger())
-        await dc.avatar(ch, "凜", [], Stranger())
+        await dc.picture("avatar", ch, "凜", [], Stranger())
 
     asyncio.run(run())
     assert ch.log == [] and dc.bot.stories.active("discord:42") is None

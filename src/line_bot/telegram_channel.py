@@ -278,6 +278,7 @@ class TelegramChannel:
         method, field = {
             MediaKind.IMAGE: ("sendPhoto", "photo"),
             MediaKind.SOUND: ("sendVoice", "voice"),
+            MediaKind.VIDEO: ("sendVideo", "video"),
         }[media.kind]
         message_id = await self._post(target, {"files": {field: (media.filename, media.data)}}, method)
         if message_id is not None:

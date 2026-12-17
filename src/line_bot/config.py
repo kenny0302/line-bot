@@ -43,12 +43,15 @@ class Settings:
     public_url: str = ""
     llm_base_url: str | None = None
     llm_max_context: int | None = None
+    llm_fallback_model: str | None = None
     llm_thinking: str = DEFAULT_THINKING
     llm_max_parallel: int | None = None
     memory_delay: float = 0
     image_model: str | None = None
     sound_model: str | None = None
     sound_voice: str | None = None
+    video_model: str | None = None
+    video_daily_limit: int = 10
     discord_token: str | None = None
     telegram_token: str | None = None
     telegram_allowed_users: frozenset[int] = frozenset()
@@ -70,7 +73,15 @@ class Settings:
             raise RuntimeError("IMAGE_MODEL、SOUND_MODEL 只支援 OpenRouter：LLM_BASE_URL 要是 https://openrouter.ai/api/v1")
         if sound_model and not sound_model.startswith("fish-audio/"):
             raise RuntimeError("SOUND_MODEL 只支援 Fish Audio 的模型（fish-audio/ 開頭）：角色的聲音是它的")
+        video_model, video_daily_limit = os.getenv("VIDEO_MODEL") or None, int(os.getenv("VIDEO_DAILY_LIMIT") or 10)
+        if video_model and not (image_model and sound_model):
+            raise RuntimeError("VIDEO_MODEL 需要 IMAGE_MODEL（畫開頭圖）與 SOUND_MODEL（角色的聲音）")
+        if video_daily_limit < 1:
+            raise RuntimeError("VIDEO_DAILY_LIMIT 必須為正整數；要關掉影片就把 VIDEO_MODEL 留空")
         return cls(
+            llm_fallback_model=os.getenv("LLM_FALLBACK_MODEL") or None,
+            video_model=video_model,
+            video_daily_limit=video_daily_limit,
             image_model=image_model,
             sound_model=sound_model,
             sound_voice=os.getenv("SOUND_VOICE") or None,

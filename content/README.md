@@ -4,6 +4,7 @@
 content/
   characters/<角色id>.yaml   一個檔案一個角色
   characters/<圖檔>           頭像（png/jpg/webp，1600 萬像素以內，載入時自動裁成 256px 正方形 PNG）
+                             立繪（同樣的格式與上限，短邊至少 256px，不裁切，長邊縮到 1024px）
   scenarios/<劇本id>.yaml    多角色劇本（選填）
 ```
 
@@ -20,6 +21,9 @@ content/
 | `intro` | | 簡介，`/list`、`/cast` 給玩家看 |
 | `gender` | | 性別 |
 | `avatar` | | 頭像檔名（相對於此 yaml） |
+| `voice` | | `/sound`、`/video` 用的 Fish Audio 聲音 ID（聲音頁網址 `/m/` 後面那串）。省略時第一次開口自動選，每個故事各選一次 |
+| `look` | | 固定的外觀，一句英文，例如 `a 17-year-old girl with long black twin tails, brown eyes, wearing a navy school blazer`。`/image`、`/video` 每次都照這句畫。省略時由 AI 依 `description` 寫一次 |
+| `portrait` | | 立繪檔名（相對於此 yaml），給繪圖模型當參考圖，建議單人、正面、露出衣著、背景單純。會傳給繪圖模型的廠商，不要用真人照片。省略時依 `look` 自動畫一張 |
 | `description` | ✓ | 角色設定全文，**逐字**放進提示詞，AI 必須遵守。寫法自由，可用 `[Character Description]`、`[Speech Pattern & Habits]`、`[Likes]` 等段落；「玩家」「User」指使用者 |
 | `examples` | | 範例回覆（列表），讓 AI 掌握語氣與格式，不會照抄 |
 | `opening` | | 開場白，這個角色說的第一段話；動作寫在（）裡、對白用「」 |

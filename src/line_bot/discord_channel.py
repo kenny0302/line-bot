@@ -98,8 +98,9 @@ class DiscordChannel:
             if message.author.bot or message.webhook_id or not message.content.strip():
                 return
             text = message.content.strip()
-            if text.lower().startswith("/avatar"):
-                await self.avatar(message.channel, text[len("/avatar"):].strip(), message.attachments, message.author)
+            command, _, name = text.partition(" ")
+            if command.lower() in ("/avatar", "/portrait"):
+                await self.picture(command[1:].lower(), message.channel, name.strip(), message.attachments, message.author)
                 return
             await self.handle(message.channel, text, message.author, message)
 
@@ -107,16 +108,21 @@ class DiscordChannel:
         async def on_message_delete(message: discord.Message):
             await self.session.said_deleted(message.channel, message)
 
-        @tree.command(name="avatar", description="替目前故事的角色換頭像")
-        @app_commands.rename(name="角色", image="圖片")
-        async def avatar_cmd(interaction: discord.Interaction, name: str, image: discord.Attachment):
-            await interaction.response.defer(ephemeral=True, thinking=True)
-            await self.avatar(interaction.channel, name, [image], interaction.user)
-            await interaction.delete_original_response()
+        tree.add_command(self._slash_picture("avatar", "替目前故事的角色換頭像"))
+        tree.add_command(self._slash_picture("portrait", "替目前故事的角色換立繪，/image 與 /video 會照著畫"))
 
         # 斜線指令：對應到同名的文字指令
         for command in menu("discord"):
             tree.add_command(self._slash(command.name, command.menu, command.arg))
+
+    def _slash_picture(self, command: str, desc: str) -> app_commands.Command:
+        @app_commands.rename(name="角色", image="圖片")
+        async def run(interaction: discord.Interaction, name: str, image: discord.Attachment):
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            await self.picture(command, interaction.channel, name, [image], interaction.user)
+            await interaction.delete_original_response()
+
+        return app_commands.Command(name=command, description=desc, callback=run)
 
     def _slash(self, name: str, desc: str, arg: str | None) -> app_commands.Command:
         async def run(interaction: discord.Interaction, value: str = ""):
@@ -173,18 +179,22 @@ class DiscordChannel:
             except discord.HTTPException as e:
                 log.warning("discord retract failed: %s", e)
 
-    async def avatar(self, channel, name: str, attachments: list[discord.Attachment], user: discord.abc.User) -> None:
+    async def picture(
+        self, command: str, channel, name: str, attachments: list[discord.Attachment], user: discord.abc.User
+    ) -> None:
+        """/avatar 與 /portrait：把附圖設成角色的頭像或立繪。"""
+        change = {"avatar": self.bot.set_avatar, "portrait": self.bot.set_portrait}[command]
         if not await self.session.admit(channel, player(user)):
             return
         images = [a for a in attachments if (a.content_type or "").startswith("image/")]
         if not name or not images:
-            await channel.send("用法：傳一張圖片，並在訊息裡打「/avatar 角色名」（或用斜線指令 /avatar）")
+            await channel.send(f"用法：傳一張圖片，並在訊息裡打「/{command} 角色名」（或用斜線指令 /{command}）")
             return
         if images[0].size > 8 * 1024 * 1024:
             await channel.send("圖片太大，請小於 8MB")
             return
         data = await images[0].read()
-        result = await asyncio.get_running_loop().run_in_executor(None, self.bot.set_avatar, chat_id(channel), name, data)
+        result = await asyncio.get_running_loop().run_in_executor(None, change, chat_id(channel), name, data)
         await channel.send(result)
 
     async def send(self, channel, beats: list[Beat], sent: list | None = None) -> None:
