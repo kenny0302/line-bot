@@ -38,6 +38,7 @@ from line_bot.session import ChannelSession
 from line_bot.store import StoryStore
 from line_bot.telegram_channel import Target, TelegramAPI
 from line_bot.turn import Cancelled, Turn
+from line_bot.turn_queue import MAKERS, WORKERS
 
 KENNY = Player("1", "kenny")
 PNG, MP3 = b"\x89PNG...", b"ID3..."
@@ -549,10 +550,11 @@ class FakeStudio:
     """做出來的檔案內容就是那段回覆；hold 時等到 release 才做好。"""
 
     def __init__(self):
-        self.hold, self.error, self.casting = False, None, {}
+        self.hold, self.error, self.casting, self.count = False, None, {}, 0
         self.started, self.release = threading.Event(), threading.Event()
 
     def make(self, kind, recent, keep):
+        self.count += 1
         self.started.set()
         if self.hold:
             assert self.release.wait(5)
@@ -669,6 +671,82 @@ def test_story_goes_on_while_it_is_made(room, command, made):
         await asyncio.wait_for(room.type("走吧"), 2)
 
     assert while_making(room, go_on, command) == ["早安", "1上", "1下", command, "走吧", "2上", "2下", f"{made}<1上>"]
+
+
+def test_picture_still_being_sent_when_its_reply_is_replaced_is_taken_back(room):
+    room.say("早安")
+    post = room.screen.post
+
+    async def run():
+        sending, go = asyncio.Event(), asyncio.Event()
+
+        async def slow(text):
+            if "圖片" in text:
+                sending.set()
+                await go.wait()
+            return await post(text)
+
+        room.screen.post = slow
+        picture = asyncio.create_task(room.type("/image"))
+        await sending.wait()
+        await room.type("/retry")
+        go.set()
+        await picture
+
+    asyncio.run(run())
+    assert list(room.screen.shown.values()) == ["早安", "/image", "/retry", "2上", "2下"]
+    room.screen.post = post
+    assert room.say("/undo")[:2] == ["/image", "/retry"]
+
+
+def test_asking_again_for_the_same_film_leaves_room_for_others(room):
+    """重複的 /video 會等第一支拍完。"""
+    room.say("早安")
+    room.studio.hold = True
+
+    async def run():
+        films = [asyncio.create_task(room.type("/video")) for _ in range(10)]
+        while room.studio.count < 10:
+            await asyncio.sleep(0.01)
+        room.studio.release.set()
+        await asyncio.gather(*films)
+
+    asyncio.run(asyncio.wait_for(run(), 3))
+
+
+def test_many_pictures_at_once_hold_up_no_conversation(room):
+    room.say("早安")
+    room.studio.hold = True
+
+    async def run():
+        making = [asyncio.create_task(room.type("/image")) for _ in range(MAKERS + WORKERS)]
+        while not room.studio.started.is_set():
+            await asyncio.sleep(0.01)
+        try:
+            await asyncio.wait_for(room.session.handle("別的聊天", "/help", KENNY), 2)
+            await asyncio.wait_for(room.type("走吧"), 2)
+        finally:
+            room.studio.release.set()
+        await asyncio.gather(*making)
+
+    asyncio.run(run())
+    assert list(room.screen.shown.values()).count("圖片<1上>") == MAKERS + WORKERS
+
+
+def test_picture_taken_back_before_its_turn_is_never_started(room):
+    room.say("早安")
+    room.studio.hold = True
+
+    async def run():
+        making = [asyncio.create_task(room.type("/image")) for _ in range(MAKERS + 1)]
+        while room.studio.count < MAKERS:
+            await asyncio.sleep(0.01)
+        await room.type("/undo")
+        room.studio.release.set()
+        await asyncio.gather(*making)
+
+    asyncio.run(run())
+    assert room.studio.count == MAKERS and not any("圖片" in text for text in room.screen.shown.values())
 
 
 @pytest.mark.parametrize("command", ["/undo", "/retry"])

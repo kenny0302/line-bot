@@ -57,6 +57,8 @@ class _Shown:
     said: Any | None
     reply: list[Any] = field(default_factory=list)
     withdrawn: bool = False
+    # 被 /retry 的新回覆取代了：bot 送出的都要收回，玩家那句留著
+    replaced: bool = False
 
 
 class ChannelSession[Place]:
@@ -99,6 +101,8 @@ class ChannelSession[Place]:
             with self._queue.enter(cid, job.waits) as run:
                 async with self.platform.typing(place):
                     reply = await run(job.run)
+                    if reply.rest:
+                        reply = await self._queue.make(reply.rest)
             match reply.kind:
                 case Kind.CANCELLED:
                     await self._withdraw(place, shown)
@@ -120,14 +124,13 @@ class ChannelSession[Place]:
                     await self._finish(place, shown, reply)
         except Exception:
             log.exception("%s handle failed", self.platform.name)
-            # 還沒輪到就失敗的話，不能讓 /undo 以為它還在等
-            shown.turn.cancel()
+            self.bot.give_up(cid, shown.turn)
 
     async def in_turn[D, T](self, place: Place, load: Callable[[], Awaitable[D]], work: Callable[[D], T]) -> T:
         """先排好位置再 load（例如下載附圖），等這個聊天前面的話都做完才執行 work。"""
         with self._queue.enter(self.platform.chat_id(place)) as run:
             data = await load()
-            return await run(lambda _: work(data))
+            return await run(lambda: work(data))
 
     async def said_deleted(self, place: Place, said: Any) -> None:
         """玩家在平台上刪掉自己的訊息：它是最近的一輪就一併收回，不是就不動。"""
@@ -156,15 +159,22 @@ class ChannelSession[Place]:
             if reply.media:
                 await self._send_media(place, reply.media, shown.reply)
         finally:
-            # 還在送的時候就被收回了：之後才送出的也要收回
+            # 還在送的時候就被收回或取代了：之後才送出的也要收回
             if shown.withdrawn:
                 await self._withdraw(place, shown)
+            elif shown.replaced:
+                await self._clear(place, shown)
         if shown.withdrawn:
             return
         # 新回覆完整送出後才收回被取代的那段
         for old in replaced:
-            refs, old.reply = old.reply, []
-            await self.platform.delete(place, refs)
+            old.replaced = True
+            await self._clear(place, old)
+
+    async def _clear(self, place: Place, shown: _Shown) -> None:
+        refs = shown.reply[:]
+        shown.reply.clear()
+        await self.platform.delete(place, refs)
 
     async def _send_media(self, place: Place, media: Media, sent: list[Any]) -> None:
         try:

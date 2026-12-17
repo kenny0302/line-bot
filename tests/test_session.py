@@ -231,6 +231,7 @@ def test_message_that_never_got_its_turn_is_not_waited_for(tmp_path):
     session.platform.typing = offline
     asyncio.run(session.handle(None, "走吧", KENNY))
     session.platform.typing = works
+    assert bot._open["c"] == []
     # 收回的是上一輪，不是那句沒有處理到的話；後面的話也還輪得到
     asyncio.run(session.handle(None, "/undo", KENNY))
     assert bot.stories.active_with_recent("c")[1] == []

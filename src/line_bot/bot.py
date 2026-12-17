@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+from functools import partial
 from itertools import zip_longest
 from pathlib import Path
 
@@ -90,6 +91,8 @@ class Reply:
     # story、retry、media、undone 是哪一輪；failed 時有值表示之後可以用 /undo 收回玩家那句
     turn: Turn | None = None
     media: Media | None = None
+    # 還要做很久才有結果：其他欄位都不算數，以 rest() 回傳的為準。這時已經不佔順序，後面的話可以先做
+    rest: "Callable[[], Reply] | None" = None
 
 
 def notice(text: str) -> Reply:
@@ -98,14 +101,13 @@ def notice(text: str) -> Reply:
 
 @dataclass(frozen=True)
 class Request:
-    """一則指令：發生在哪個故事空間、指令後面的參數、誰說的、串流用的 emit、取消用的 turn、提早讓出順序用的 leave。"""
+    """一則指令：發生在哪個故事空間、指令後面的參數、誰說的、串流用的 emit、取消用的 turn。"""
 
     chat_id: str
     arg: str
     player: "Player | None" = None
     emit: Callable[[list[Beat]], None] | None = None
     turn: Turn | None = None
-    leave: Callable[[], None] = lambda: None
 
     @property
     def platform(self) -> str:
@@ -135,16 +137,14 @@ class Command:
 
 @dataclass(frozen=True)
 class Job:
-    """收到的一則訊息要做的事。waits 時要等這個聊天前面的話都做完才能執行 run。
+    """收到的一則訊息要做的事。waits 時要等這個聊天前面的話都做完才能執行 run。"""
 
-    run 的參數是 leave：呼叫後就不再佔著順序，後面的話可以開始做。
-    """
-
-    run: Callable[[Callable[[], None]], Reply]
+    run: Callable[[], Reply]
     waits: bool = True
 
     def now(self) -> Reply:
-        return self.run(lambda: None)
+        reply = self.run()
+        return reply.rest() if reply.rest else reply
 
 
 def memory_queries(text: str, recent: list[Message]) -> list[str]:
@@ -297,18 +297,23 @@ class Bot:
         cmd = ALIASES.get(head.lower())
         if cmd is None:
             self._expect(chat_id, turn)
-            return Job(lambda _: self.chat(text, chat_id, emit, self.player_name(chat_id, player), turn))
+            return Job(lambda: self.chat(text, chat_id, emit, self.player_name(chat_id, player), turn))
         req = Request(chat_id, arg.strip(), player, emit, turn)
         handler = cmd.handler
         if handler is None or (cmd.platforms and req.platform not in cmd.platforms):
             where = "、".join(PLATFORM_NAMES.get(p, p) for p in sorted(cmd.platforms or ()))
-            return Job(lambda _: notice(f"這個指令只在 {where} 有效"), waits=False)
+            return Job(lambda: notice(f"這個指令只在 {where} 有效"), waits=False)
         if cmd.at_once and (reply := cmd.at_once(self, req)):
-            return Job(lambda _: reply, waits=False)
-        return Job(lambda leave: handler(self, replace(req, leave=leave)), waits=not cmd.views(req))
+            return Job(lambda: reply, waits=False)
+        return Job(lambda: handler(self, req), waits=not cmd.views(req))
 
     def _expect(self, chat_id: str, turn: Turn) -> None:
         self._open[chat_id].append(turn)
+
+    def give_up(self, chat_id: str, turn: Turn) -> None:
+        """receive 之後出了錯，Job 可能沒有執行：不能讓 /undo 以為這句話還在等。已經有結果的不受影響。"""
+        if turn in self._open[chat_id]:
+            self._open[chat_id].remove(turn)
 
     def new_story(self, chat_id: str, idea: str) -> list[Beat]:
         if not idea:
@@ -598,8 +603,8 @@ class Bot:
     def withdraw(self, chat_id: str, turn: Turn | None = None) -> Job:
         """同 undo，但像 receive 一樣分成兩步：能中斷的在這裡就中斷，要從故事刪除的排隊做。"""
         if reply := self._interrupt(chat_id, turn):
-            return Job(lambda _: reply, waits=False)
-        return Job(lambda _: self._take_back(chat_id, turn))
+            return Job(lambda: reply, waits=False)
+        return Job(lambda: self._take_back(chat_id, turn))
 
     def _interrupt(self, chat_id: str, turn: Turn | None = None) -> Reply | None:
         """中斷還沒有結果的那一輪，不會等待；沒有可以中斷的就是 None。"""
@@ -639,18 +644,18 @@ class Bot:
         chat_id: str,
         make: Callable[[Studio], Callable[[Card, list[Message], Commission], Media]],
         turn: Turn | None = None,
-        leave: Callable[[], None] = lambda: None,
     ) -> Reply:
-        """把最後一段回覆做成圖片、語音或影片（make 選出 Studio 的 picture、reading 或 film）。對話不會改變。"""
+        """把最後一段回覆做成圖片、語音或影片（make 選出 Studio 的 picture、reading 或 film）。對話不會改變。
+
+        這裡只確定要做哪一段；做圖要幾十秒，放在 Reply.rest，期間不佔著鎖與順序，故事可以繼續。
+        """
         turn = turn or Turn()
         if not self.studio:
             return notice("這個 bot 沒有開啟圖片、語音與影片功能（IMAGE_MODEL、SOUND_MODEL、VIDEO_MODEL 沒有設定）")
-        # 前面的話做完才知道最後一段是什麼；做圖要幾十秒，期間不佔著鎖與順序，故事可以繼續
         with self._locks[chat_id]:
             s, rows = self.stories.active_with_recent(chat_id)
             # 不受前情提要影響：兩次 /video 之間舊對話被摘要掉時，仍然認得出是同一支影片
             recent = self.stories.before(s.id, rows[-1][0] + 1, FILM_BEFORE + 1) if rows else []
-        leave()
         if turn.cancelled:
             return Reply([], Kind.CANCELLED)
         if not s:
@@ -658,8 +663,18 @@ class Bot:
         if not rows or rows[-1][1].role != "assistant":
             return notice(NO_REPLY)
         command = _Command(self, s, turn, *rows[-1])
+        work = partial(make(self.studio), s.card, recent, command)
+        turn_id = last[0][0] if (last := last_turn(rows)) else None
+        return Reply([], rest=lambda: self._make(chat_id, work, command, turn, turn_id))
+
+    def _make(
+        self, chat_id: str, make: Callable[[], Media], command: _Command, turn: Turn, turn_id: int | None
+    ) -> Reply:
+        """turn_id 是成品屬於哪一輪；開場白沒有。"""
         try:
-            media = make(self.studio)(s.card, recent, command)
+            # 等著要做的時候可能已經被收回
+            command.check()
+            media = make()
         except Cancelled:
             return Reply([], Kind.CANCELLED)
         except MediaError as e:
@@ -667,8 +682,8 @@ class Bot:
         with self._locks[chat_id]:
             if command.stale() or not turn.settle():
                 return Reply([], Kind.CANCELLED)
-            if last := last_turn(rows):
-                turn.id = last[0][0]
+            if turn_id is not None:
+                turn.id = turn_id
         return Reply([], Kind.MEDIA, turn, media)
 
     def _recall(self, s, queries: list[str]) -> tuple[list[str], list[str]]:
@@ -787,19 +802,19 @@ COMMANDS: dict[str, Command] = {
         ),
         Command(
             "image",
-            lambda b, r: b.depict(r.chat_id, lambda studio: studio.picture, r.turn, r.leave),
+            lambda b, r: b.depict(r.chat_id, lambda studio: studio.picture, r.turn),
             "把上一段回覆畫成圖片",
             "把上一段回覆畫成圖片",
         ),
         Command(
             "sound",
-            lambda b, r: b.depict(r.chat_id, lambda studio: studio.reading, r.turn, r.leave),
+            lambda b, r: b.depict(r.chat_id, lambda studio: studio.reading, r.turn),
             "把上一段回覆唸出來（對白是日文）",
             "把上一段回覆唸出來：旁白唸中文，角色用各自的聲音唸日文",
         ),
         Command(
             "video",
-            lambda b, r: b.depict(r.chat_id, lambda studio: studio.film, r.turn, r.leave),
+            lambda b, r: b.depict(r.chat_id, lambda studio: studio.film, r.turn),
             "把上一段回覆拍成動畫（你的視角）",
             "把上一段回覆拍成動畫：你的視角，角色用日文說出每一句對白，附中文字幕；要等幾分鐘，每天有次數上限",
         ),
