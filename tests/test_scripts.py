@@ -13,7 +13,15 @@ REPO = Path(__file__).resolve().parent.parent
 
 
 def run(cwd, *cmd, stdin=None, **env):
-    return subprocess.run(cmd, cwd=cwd, input=stdin, capture_output=True, text=True, env={**os.environ, **env}, timeout=20)
+    # 部署時 remote-deploy.sh 會帶著真的 BUCKET、BACKUP_S3 等設定來跑測試，不能傳進被測的腳本
+    kept = {name: os.environ[name] for name in ("PATH", "HOME", "TMPDIR") if name in os.environ}
+    kept |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    return subprocess.run(cmd, cwd=cwd, input=stdin, capture_output=True, text=True, env={**kept, **env}, timeout=20)
+
+
+def test_real_deploy_settings_do_not_reach_the_scripts(tmp_path, monkeypatch):
+    monkeypatch.setenv("BACKUP_S3", "s3://real/backups")
+    assert "real" not in run(tmp_path, "env").stdout
 
 
 def git(cwd, *args):
