@@ -7,7 +7,7 @@ import threading
 import pytest
 from support import fail_on, make_bot
 
-from line_bot.bot import Player
+from line_bot.bot import Picture, Player
 from line_bot.card import Card
 from line_bot.session import ChannelSession
 from line_bot.store import StoryStore
@@ -157,9 +157,20 @@ def test_a_long_queue_holds_up_neither_undo_nor_other_chats(tmp_path):
     assert bot.stories.count_messages(bot.stories.active("c").id) == 0
 
 
+def png():
+    from io import BytesIO
+
+    from PIL import Image
+
+    out = BytesIO()
+    Image.new("RGB", (300, 400), "red").save(out, "PNG")
+    return out.getvalue()
+
+
 def test_what_can_and_cannot_be_done_while_a_reply_is_written(tmp_path):
     llm = Stuck()
-    _, session = crowded(tmp_path, llm)
+    bot, session = crowded(tmp_path, llm)
+    bot.avatar_dir = tmp_path / "avatars"
     done = []
 
     async def run():
@@ -171,18 +182,22 @@ def test_what_can_and_cannot_be_done_while_a_reply_is_written(tmp_path):
             for text in ("/help", "/whoami", "/cast", "/recap", "/name", "/play", "/switch", "/voice"):
                 await asyncio.wait_for(session.handle(None, text, KENNY), 2)
             # 會改故事的要等
-            change = asyncio.create_task(session.in_turn(None, picture, done.append))
+            change = asyncio.create_task(session.handle(None, Picture("avatar", "公主", 10, picture), KENNY))
             await asyncio.sleep(0.05)
-            assert not done and not writing.done()
+            assert done == ["下載"] and not avatars() and not writing.done()
         finally:
             llm.go.set()
         await asyncio.gather(writing, change)
 
     async def picture():
-        return "換圖"
+        done.append("下載")
+        return png()
+
+    def avatars():
+        return [name for name, file in bot.stories.active("c").card.avatars().items() if file]
 
     asyncio.run(run())
-    assert done == ["換圖"]
+    assert avatars() == ["公主"]
 
 
 def test_new_name_signs_only_what_is_said_after_it(tmp_path):
@@ -231,9 +246,40 @@ def test_message_that_never_got_its_turn_is_not_waited_for(tmp_path):
     session.platform.typing = offline
     asyncio.run(session.handle(None, "走吧", KENNY))
     session.platform.typing = works
-    assert bot._open["c"] == []
+    assert bot.turns.waiting("c") == []
     # 收回的是上一輪，不是那句沒有處理到的話；後面的話也還輪得到
     asyncio.run(session.handle(None, "/undo", KENNY))
     assert bot.stories.active_with_recent("c")[1] == []
     asyncio.run(session.handle(None, "再來", KENNY))
     assert len(bot.stories.active_with_recent("c")[1]) == 2
+
+
+@pytest.mark.parametrize(
+    "name, size, attached, reason",
+    [("公主", None, False, "用法"), ("公主", 9 * 1024 * 1024, True, "太大"), ("", 10, True, "用法")],
+    ids=["no-image", "too-big", "no-name"],
+)
+def test_picture_that_cannot_be_used_is_told_without_downloading(tmp_path, name, size, attached, reason):
+    bot, session = crowded(tmp_path, Numbered())
+    bot.portrait_dir = tmp_path / "portraits"
+    fetched = []
+
+    async def fetch():
+        fetched.append(True)
+        return png()
+
+    asyncio.run(session.handle(None, Picture("portrait", name, size, fetch if attached else None), KENNY))
+    assert [reason in text for text in session.platform.shown.values()] == [True]
+    assert fetched == [] and bot.stories.active("c").card.portraits() == {}
+
+
+def test_picture_that_could_not_be_downloaded_is_told(tmp_path):
+    bot, session = crowded(tmp_path, Numbered())
+    bot.portrait_dir = tmp_path / "portraits"
+
+    async def broken():
+        raise ConnectionError("down")
+
+    asyncio.run(session.handle(None, Picture("portrait", "公主", 10, broken), KENNY))
+    assert list(session.platform.shown.values()) == ["（圖片下載失敗，請再傳一次）"]
+    assert bot.stories.active("c").card.portraits() == {}

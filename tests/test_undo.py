@@ -129,10 +129,10 @@ def test_undo_takes_back_the_message_that_is_still_queued_first(tmp_path):
     first = in_thread(lambda: bot.respond("第一句", "c", emit=lambda beats: None))
     assert llm.stuck.wait(5)
     second = in_thread(lambda: bot.respond("第二句", "c", emit=lambda beats: None))
-    while len(bot._open["c"]) < 2:
+    while len(bot.turns.waiting("c")) < 2:
         time.sleep(0.01)
     bot.respond("/undo", "c")
-    assert len([t for t in bot._open["c"] if not t.cancelled]) == 1
+    assert len(bot.turns.waiting("c")) == 1
     bot.respond("/undo", "c")
     assert first().kind is second().kind is Kind.CANCELLED and llm.n == 1
     assert saved(bot) == []

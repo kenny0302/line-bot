@@ -7,9 +7,9 @@ import logging
 import discord
 from discord import app_commands
 
-from .bot import Bot, Command, Player, Unheard, menu
+from .bot import Bot, Command, Picture, Player, Voice, menu
 from .media import Media
-from .session import ChannelSession, audio_format, check_voice
+from .session import ChannelSession
 from .story import Beat
 
 log = logging.getLogger(__name__)
@@ -164,17 +164,8 @@ class DiscordChannel:
         await self.session.handle(channel, text, player(user), said)
 
     async def hear(self, channel, voice: discord.Attachment, user: discord.abc.User, said: discord.Message | None = None) -> None:
-        async def record() -> tuple[bytes, str]:
-            # 長度是傳送的那一端自己填的，大小才可靠
-            check_voice(voice.duration, voice.size)
-            try:
-                data = await voice.read()
-            except discord.HTTPException as e:
-                log.warning("discord voice download failed: %s", e)
-                raise Unheard("語音下載失敗，請再傳一次") from None
-            return data, audio_format(voice.content_type)
-
-        await self.session.hear(channel, record, player(user), said)
+        # 長度是傳送的那一端自己填的，大小才可靠
+        await self.session.handle(channel, Voice(voice.duration, voice.size, voice.content_type, voice.read), player(user), said)
 
     # --- Platform：給 ChannelSession 用 ---
 
@@ -207,18 +198,9 @@ class DiscordChannel:
         self, command: str, channel, name: str, attachments: list[discord.Attachment], user: discord.abc.User
     ) -> None:
         """/avatar 與 /portrait：把附圖設成角色的頭像或立繪。"""
-        change = {"avatar": self.bot.set_avatar, "portrait": self.bot.set_portrait}[command]
-        if not await self.session.admit(channel, player(user)):
-            return
-        images = [a for a in attachments if (a.content_type or "").startswith("image/")]
-        if not name or not images:
-            await channel.send(f"用法：傳一張圖片，並在訊息裡打「/{command} 角色名」（或用斜線指令 /{command}）")
-            return
-        if images[0].size > 8 * 1024 * 1024:
-            await channel.send("圖片太大，請小於 8MB")
-            return
-        result = await self.session.in_turn(channel, images[0].read, lambda data: change(chat_id(channel), name, data))
-        await channel.send(result)
+        image = next((a for a in attachments if (a.content_type or "").startswith("image/")), None)
+        picture = Picture(command, name, image.size, image.read) if image else Picture(command, name)
+        await self.session.handle(channel, picture, player(user))
 
     async def send(self, channel, beats: list[Beat], sent: list | None = None) -> None:
         """送出段落；有給 sent 時，每送出一則就把訊息記進去（之後可以 delete）。"""

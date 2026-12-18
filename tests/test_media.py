@@ -953,6 +953,25 @@ def test_discord_portrait_command_takes_an_attached_image(tmp_path):
     assert {o.name for o in dc.tree.get_command("portrait").parameters} == {"name", "image"}
 
 
+@pytest.mark.parametrize(
+    "content_type, size, reason", [("image/png", 9 * 1024 * 1024, "太大"), ("text/plain", 10, "用法")], ids=["too-big", "not-an-image"]
+)
+def test_discord_picture_that_cannot_be_used_is_not_downloaded(tmp_path, content_type, size, reason):
+    dc, ch = make_discord(tmp_path)
+    dc.bot.portrait_dir = PORTRAITS
+    dc.bot.stories.start("discord:42", CARD)
+
+    class Upload:
+        async def read(self):
+            raise AssertionError("不該下載")
+
+    upload = Upload()
+    upload.content_type, upload.size = content_type, size
+    asyncio.run(dc.picture("portrait", ch, "公主", [upload], FakeUser()))
+    assert len(ch.log) == 1 and reason in ch.log[0][3]
+    assert dc.bot.stories.active("discord:42").card.portraits() == {}
+
+
 def test_picture_goes_to_the_story_that_was_open_when_it_was_sent(tmp_path):
     dc, ch = make_discord(tmp_path)
     dc.bot.portrait_dir = tmp_path / "kept"

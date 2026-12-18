@@ -3,7 +3,7 @@
 import logging
 import threading
 from collections import defaultdict
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -11,7 +11,7 @@ from enum import Enum
 from functools import partial
 from itertools import zip_longest
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from . import story as st
 from .avatars import (
@@ -33,7 +33,7 @@ from .openrouter import ServiceError
 from .screenplay import FILM_BEFORE, Stage
 from .store import Story, StoryStore
 from .story import Beat
-from .turn import Cancelled, Turn
+from .turn import Cancelled, Turn, Turns
 from .window import ContextWindow
 from .zh import to_traditional, traditional_stream
 
@@ -61,6 +61,10 @@ QUERY_CONTEXT = 200
 # 玩家的語音訊息最長幾秒、檔案最大多少：音檔整個放進記憶體再送出去轉文字
 MAX_VOICE_SECONDS = 120
 MAX_VOICE_BYTES = 5_000_000
+# /avatar、/portrait 附圖的檔案大小上限
+MAX_PICTURE_BYTES = 8 * 1024 * 1024
+# 語音訊息的 content type → 轉文字服務的格式名稱。Telegram 與 Discord 的語音訊息都是 ogg
+AUDIO_FORMATS = {"audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/x-m4a": "m4a", "audio/wav": "wav", "audio/webm": "webm"}
 # 串流在送出任何段落前失敗時的總嘗試次數
 STREAM_ATTEMPTS = 2
 
@@ -104,6 +108,34 @@ def notice(text: str) -> Reply:
     return Reply([sys(text)])
 
 
+def audio_format(content_type: str | None) -> str:
+    return AUDIO_FORMATS.get((content_type or "").split(";")[0].strip(), "ogg")
+
+
+@dataclass(frozen=True)
+class Voice:
+    """玩家的語音訊息。seconds、size 是平台給的長度與檔案大小（不知道就是 None）；fetch 下載音檔，失敗就丟例外。"""
+
+    seconds: float | None
+    size: int | None
+    content_type: str | None
+    fetch: Callable[[], Awaitable[bytes]]
+
+
+@dataclass(frozen=True)
+class Picture:
+    """/avatar 或 /portrait（command）附的圖，要給角色 name。沒有附圖時 fetch 是 None。"""
+
+    command: str
+    name: str
+    size: int | None = None
+    fetch: Callable[[], Awaitable[bytes]] | None = None
+
+
+# 把同步的工作交給執行緒做，不佔 event loop
+Offload = Callable[[Callable[[], Any]], Awaitable[Any]]
+
+
 @dataclass(frozen=True)
 class Request:
     """一則指令：發生在哪個故事空間、指令後面的參數、誰說的、串流用的 emit、取消用的 turn。"""
@@ -138,18 +170,37 @@ class Command:
     views: Callable[[Request], bool] = lambda r: False
     # 一收到就先做、不能等待的事；有結果就直接回覆，不再排隊執行 handler
     at_once: Callable[["Bot", Request], Reply | None] | None = None
+    # 會開始一輪回覆（/continue、/retry）：和打字一樣，一收到就能被 /undo 中斷
+    opens: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass
 class Job:
-    """收到的一則訊息要做的事。waits 時要等這個聊天前面的話都做完才能執行 run。"""
+    """收到的一則訊息要做的事。waits 時要等這個聊天前面的話都做完才能執行 run。
+
+    用 with 包住：離開時這句話若沒有做（出錯、放棄），/undo 不會以為它還在等。
+    """
 
     run: Callable[[], Reply]
     waits: bool = True
+    # 排好位置後、輪到之前先做的事（下載、轉文字），同步的部分交給 Offload；回傳 Reply 時這一輪就以它結束，不執行 run
+    prepare: Callable[[Offload], Awaitable[Reply | None]] | None = None
+    # 語音轉成的文字（prepare 之後才有）：輪到時先顯示給玩家確認
+    heard: str | None = None
+    close: Callable[[], None] = lambda: None
+
+    def __enter__(self) -> "Job":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
     def now(self) -> Reply:
-        reply = self.run()
-        return reply.rest() if reply.rest else reply
+        """不排隊直接做完；要先下載的（語音、附圖）只能交給 ChannelSession。"""
+        assert not self.prepare, "Voice、Picture 要經過 ChannelSession.handle"
+        with self:
+            reply = self.run()
+            return reply.rest() if reply.rest else reply
 
 
 def memory_queries(text: str, recent: list[Message]) -> list[str]:
@@ -281,20 +332,9 @@ class Bot:
         self.ears = ears
         # 同一個故事同時只有一處在改。先後順序由呼叫端排好（TurnQueue），鎖不保證先到先得
         self._locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
-        # 每個聊天空間等待中與生成中的各輪（舊到新），以及最近一句沒有得到回覆的話
-        self._open: defaultdict[str, list[Turn]] = defaultdict(list)
-        self._failed: dict[str, Turn] = {}
+        self.turns = Turns()
 
-    def start_hearing(self, chat_id: str, turn: Turn) -> None:
-        """語音訊息一到就呼叫（不會等待）：登記這一輪，轉文字期間也能被 /undo 中斷。沒有開啟語音輸入時丟 Unheard。
-
-        之後依序呼叫 hear、spoken；中途放棄時呼叫 give_up。
-        """
-        if not self.ears:
-            raise Unheard("這個 bot 沒有開啟語音輸入（TRANSCRIBE_MODEL 沒有設定），請用打字")
-        self.expect(chat_id, turn)
-
-    def hear(self, chat_id: str, audio: bytes, audio_format: str) -> str:
+    def _hear(self, chat_id: str, audio: bytes, audio_format: str) -> str:
         """玩家的語音訊息 → 繁體中文的文字。聽不出內容時丟 Unheard。"""
         assert self.ears
         try:
@@ -319,7 +359,7 @@ class Bot:
 
     def receive(
         self,
-        text: str,
+        said: str | Voice | Picture,
         chat_id: str,
         emit: Callable[[list[Beat]], None] | None = None,
         player: Player | None = None,
@@ -327,14 +367,18 @@ class Bot:
     ) -> Job:
         """同 respond，但分成兩步：訊息一到就依序呼叫這個（不會等待），輪到時再執行回傳的 Job。
 
+        文字可能是指令；語音轉成文字後一律是故事裡說的話；Picture 是 /avatar、/portrait 附的圖。
         從這時起這句話就能被 /undo 中斷；/undo 也在這裡就中斷還沒有結果的那一輪。
         """
         turn = turn or Turn()
-        head, _, arg = text.partition(" ")
+        if isinstance(said, Voice):
+            return self._voice(said, chat_id, emit, player, turn)
+        if isinstance(said, Picture):
+            return self._picture(said, chat_id)
+        head, _, arg = said.partition(" ")
         cmd = ALIASES.get(head.lower())
         if cmd is None:
-            self.expect(chat_id, turn)
-            return Job(lambda: self.chat(text, chat_id, emit, self.player_name(chat_id, player), turn))
+            return self._opened(chat_id, turn, lambda: self.chat(said, chat_id, emit, self.player_name(chat_id, player), turn))
         req = Request(chat_id, arg.strip(), player, emit, turn)
         handler = cmd.handler
         if handler is None or (cmd.platforms and req.platform not in cmd.platforms):
@@ -342,21 +386,73 @@ class Bot:
             return Job(lambda: notice(f"這個指令只在 {where} 有效"), waits=False)
         if cmd.at_once and (reply := cmd.at_once(self, req)):
             return Job(lambda: reply, waits=False)
+        if cmd.opens:
+            return self._opened(chat_id, turn, lambda: handler(self, req))
         return Job(lambda: handler(self, req), waits=not cmd.views(req))
 
-    def spoken(
-        self, text: str, chat_id: str, emit: Callable[[list[Beat]], None], player: Player | None, turn: Turn
+    def _opened(self, chat_id: str, turn: Turn, run: Callable[[], Reply], **job: Any) -> Job:
+        """登記 turn：從這時起能被 /undo 中斷，Job 結束時登記一併取消。"""
+        self.turns.open(chat_id, turn)
+        return Job(run, close=lambda: self.turns.close(chat_id, turn), **job)
+
+    def _voice(
+        self, voice: Voice, chat_id: str, emit: Callable[[list[Beat]], None] | None, player: Player | None, turn: Turn
     ) -> Job:
-        """語音轉成的文字：一律是故事裡說的話，像指令也不執行。turn 已經由 start_hearing 登記。"""
-        return Job(lambda: self.chat(text, chat_id, emit, self.player_name(chat_id, player), turn))
+        """排好位置就下載並轉成文字，不用等前面的話做完；輪到時和打字一樣。像指令的話也只是故事裡說的話。"""
+        if not self.ears:
+            return Job(lambda: notice("（這個 bot 沒有開啟語音輸入（TRANSCRIBE_MODEL 沒有設定），請用打字）"), waits=False)
+        if (voice.seconds or 0) > MAX_VOICE_SECONDS:
+            return Job(lambda: notice(f"（語音太長了，最長 {MAX_VOICE_SECONDS} 秒）"), waits=False)
+        too_big = notice(f"（語音檔太大了，最大 {MAX_VOICE_BYTES // 1_000_000}MB）")
+        if (voice.size or 0) > MAX_VOICE_BYTES:
+            return Job(lambda: too_big, waits=False)
 
-    def expect(self, chat_id: str, turn: Turn) -> None:
-        self._open[chat_id].append(turn)
+        async def prepare(offload: Offload) -> Reply | None:
+            try:
+                audio = await voice.fetch()
+            except Exception:
+                # 平台的下載錯誤已經去掉含 token 的網址
+                log.exception("voice download failed")
+                return notice("（語音下載失敗，請再傳一次）")
+            if len(audio) > MAX_VOICE_BYTES:
+                return too_big
+            if turn.cancelled:
+                # 下載期間就被 /undo 或刪除訊息收回了
+                return Reply([], Kind.CANCELLED)
+            try:
+                job.heard = await offload(lambda: self._hear(chat_id, audio, audio_format(voice.content_type)))
+            except Unheard as e:
+                return notice(f"（{e}）")
+            return None
 
-    def give_up(self, chat_id: str, turn: Turn) -> None:
-        """receive 之後出了錯，Job 可能沒有執行：不能讓 /undo 以為這句話還在等。已經有結果的不受影響。"""
-        if turn in self._open[chat_id]:
-            self._open[chat_id].remove(turn)
+        def run() -> Reply:
+            assert job.heard
+            return self.chat(job.heard, chat_id, emit, self.player_name(chat_id, player), turn)
+
+        job = self._opened(chat_id, turn, run, prepare=prepare)
+        return job
+
+    def _picture(self, picture: Picture, chat_id: str) -> Job:
+        """排好位置就下載附圖，輪到時才換上，前面的話還在改故事時不會插隊。"""
+        fetch, command = picture.fetch, picture.command
+        if not picture.name or not fetch:
+            usage = f"用法：傳一張圖片，並在訊息裡打「/{command} 角色名」（或用斜線指令 /{command}）"
+            return Job(lambda: notice(usage), waits=False)
+        if (picture.size or 0) > MAX_PICTURE_BYTES:
+            return Job(lambda: notice(f"圖片太大，請小於 {MAX_PICTURE_BYTES // 1024 // 1024}MB"), waits=False)
+        change = {"avatar": self.set_avatar, "portrait": self.set_portrait}[command]
+        image = b""
+
+        async def prepare(offload: Offload) -> Reply | None:
+            nonlocal image
+            try:
+                image = await fetch()
+            except Exception:
+                log.exception("picture download failed")
+                return notice("（圖片下載失敗，請再傳一次）")
+            return None
+
+        return Job(lambda: notice(change(chat_id, picture.name, image)), prepare=prepare)
 
     def new_story(self, chat_id: str, idea: str) -> list[Beat]:
         if not idea:
@@ -446,12 +542,8 @@ class Bot:
     ) -> str:
         if not folder:
             return f"伺服器沒有設定{label}目錄"
-        with self._locks[chat_id]:
-            s = self.stories.active(chat_id)
-            if not s:
-                return NO_STORY
-            if name not in s.card.names():
-                return unknown_character(name, s.card)
+
+        def change(s: Story) -> Card | str:
             try:
                 filename = store(image, folder)
             except ImageTooLarge:
@@ -460,8 +552,9 @@ class Bot:
                 return f"圖片太小或太細長，短邊至少要 {PORTRAIT_MIN} 像素"
             except Exception:
                 return "無法讀取這張圖片，請改用 PNG、JPG 或 WebP"
-            self.stories.update_card(s.id, s.card.with_fields(name, **fields(filename)))
-        return f"已更新「{name}」的{label}"
+            return s.card.with_fields(name, **fields(filename))
+
+        return self._change_card(chat_id, change, name) or f"已更新「{name}」的{label}"
 
     def set_voice(self, chat_id: str, arg: str) -> str:
         """「角色 編號」或「角色 Fish 聲音 ID」；沒有參數時列出目前的聲音。"""
@@ -469,28 +562,23 @@ class Bot:
         if not name:
             s = self.stories.active(chat_id)
             return f"《{s.title}》的聲音\n{voice_menu(s.card)}" if s else NO_STORY
-        with self._locks[chat_id]:
-            s = self.stories.active(chat_id)
-            if not s:
-                return NO_STORY
-            if name not in s.card.names():
-                return unknown_character(name, s.card)
+
+        def change(s: Story) -> Card | str:
             voice = find_voice(key)
-            if not voice:
-                return f"沒有「{key}」這個聲音\n{voice_menu(s.card)}"
-            self.stories.update_card(s.id, s.card.with_fields(name, voice=voice))
-        return f"已更新「{name}」的聲音，下一次 /sound、/video 開始使用"
+            return s.card.with_fields(name, voice=voice) if voice else f"沒有「{key}」這個聲音\n{voice_menu(s.card)}"
+
+        return self._change_card(chat_id, change, name) or f"已更新「{name}」的聲音，下一次 /sound、/video 開始使用"
 
     def add_npc(self, chat_id: str, idea: str) -> str:
         if not idea:
             return "請在 /addnpc 後面描述新角色，例如：\n/addnpc 神秘的流浪吟遊詩人，似乎認識公主"
-        with self._locks[chat_id]:
-            s = self.stories.active(chat_id)
-            if not s:
-                return NO_STORY
+        npc: dict = {}
+
+        def change(s: Story) -> Card | str:
             try:
-                npc = st.create_npc(self.llm, s.card, s.summary, idea)
-                card = s.card.with_npc(npc)
+                made = st.create_npc(self.llm, s.card, s.summary, idea)
+                npc.update(made)
+                card = s.card.with_npc(made)
             except Refused:
                 return "抱歉，這個角色我沒辦法寫"
             except Exception:
@@ -498,8 +586,26 @@ class Bot:
                 return "建立角色失敗，請稍後再試"
             if npc["name"] in s.card.names():
                 return f"已經有叫「{npc['name']}」的角色了，換個構想試試"
+            return card
+
+        return self._change_card(chat_id, change) or f"新角色加入：{npc['name']}\n{npc.get('appearance', '')}\n\n他會在合適的時機登場。"
+
+    def _change_card(self, chat_id: str, change: Callable[[Story], Card | str], name: str | None = None) -> str | None:
+        """在這個故事的鎖裡改進行中故事的設定。change 回傳新的設定，或給玩家看的原因（不改）。
+
+        name 是要改的角色，故事裡沒有就不呼叫 change。回傳給玩家看的原因；改好了是 None。
+        """
+        with self._locks[chat_id]:
+            s = self.stories.active(chat_id)
+            if not s:
+                return NO_STORY
+            if name is not None and name not in s.card.names():
+                return unknown_character(name, s.card)
+            card = change(s)
+            if isinstance(card, str):
+                return card
             self.stories.update_card(s.id, card)
-        return f"新角色加入：{npc['name']}\n{npc.get('appearance', '')}\n\n他會在合適的時機登場。"
+        return None
 
     def _generate(
         self, system: str, history: list[Message], card: Card, keep: list[str], emit, turn: Turn
@@ -556,13 +662,12 @@ class Bot:
     @contextmanager
     def _taking(self, chat_id: str, turn: Turn) -> Iterator[None]:
         """做這一輪的期間不讓別人改這個故事；等待中、生成中都可以被 undo 取消。"""
-        if turn not in self._open[chat_id]:
-            self.expect(chat_id, turn)
+        self.turns.open(chat_id, turn)
         try:
             with self._locks[chat_id]:
                 yield
         finally:
-            self._open[chat_id].remove(turn)
+            self.turns.close(chat_id, turn)
 
     def chat(
         self,
@@ -584,10 +689,10 @@ class Bot:
             if not turn.settle():
                 return Reply([], Kind.CANCELLED)
             if answer is None:
-                self._failed[chat_id] = turn
+                self.turns.failed(chat_id, turn)
                 return Reply(beats, Kind.FAILED, turn)
             turn.id = self.stories.record_turn(s.id, said, answer)
-            self._failed.pop(chat_id, None)
+            self.turns.answered(chat_id)
 
         # 記憶抽取與摘要都要再呼叫 LLM，放背景執行不拖慢回覆
         self.chronicler.turn_finished(chat_id, s.id)
@@ -634,7 +739,7 @@ class Bot:
             if answer is None:
                 return Reply([*beats, sys("（原本那段回覆保留著，可以再 /retry 一次）")], Kind.FAILED)
             self.stories.replace_reply(reply_id, answer)
-            self._failed.pop(chat_id, None)
+            self.turns.answered(chat_id)
         # 舊回覆可能已經整理進長期記憶：這一輪用新內容再整理一次
         self.chronicler.reply_replaced(chat_id, s.id, user_id)
         return Reply(beats, Kind.RETRY, turn)
@@ -651,25 +756,13 @@ class Bot:
 
     def _interrupt(self, chat_id: str, turn: Turn | None = None) -> Reply | None:
         """中斷還沒有結果的那一輪，不會等待；沒有可以中斷的就是 None。"""
-        waiting = [t for t in reversed(self._open[chat_id][:]) if not t.cancelled]
-        if turn is None:
-            return notice("（已中斷）") if waiting and waiting[0].cancel() else None
-        if turn.cancel():
-            return notice("（已中斷）")
-        if turn.id is not None:
-            # 這一輪正在重新生成：整輪都要收回，不用等它寫完
-            for t in waiting:
-                if t.id == turn.id:
-                    t.cancel()
-        return None
+        return notice("（已中斷）") if self.turns.interrupt(chat_id, turn) else None
 
     def _take_back(self, chat_id: str, turn: Turn | None = None) -> Reply:
         """從故事刪除最近的一輪。"""
         with self._locks[chat_id]:
-            failed = self._failed.get(chat_id)
-            if failed and turn in (None, failed):
+            if failed := self.turns.take_failed(chat_id, turn):
                 # 最近一句沒有得到回覆，故事裡沒有它；不能往前收回到上一輪
-                del self._failed[chat_id]
                 return Reply([sys("（已收回，那句話本來就沒有記進故事）")], Kind.UNDONE, failed)
             s, rows = self.stories.active_with_recent(chat_id)
             if not s:
@@ -827,14 +920,14 @@ COMMANDS: dict[str, Command] = {
             lambda b, r: b.chat(CONTINUE, r.chat_id, r.emit, turn=r.turn),
             "你暫不行動，讓角色們推進劇情",
             "你暫不行動，讓角色們自己推進劇情",
-            at_once=lambda b, r: b.expect(r.chat_id, r.turn),
+            opens=True,
         ),
         Command(
             "retry",
             lambda b, r: b.regenerate(r.chat_id, r.emit, r.turn),
             "對上一段回覆不滿意，重新生成",
             "對上一段回覆不滿意，重新生成（你說的那句不變）",
-            at_once=lambda b, r: b.expect(r.chat_id, r.turn),
+            opens=True,
         ),
         Command(
             "undo",

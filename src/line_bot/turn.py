@@ -1,6 +1,7 @@
 """一輪對話的取消：玩家收回訊息時，等待中或生成中的那一輪要能立刻停下來。"""
 
 import threading
+from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from queue import SimpleQueue
 
@@ -74,3 +75,65 @@ class Turn:
                 yield item
         finally:
             abandoned.set()
+
+
+class Turns:
+    """每個聊天空間還沒有結果的各輪（舊到新），以及最近一句沒有得到回覆的話。
+
+    登記、中斷、放棄都在這裡：/undo 據此決定中斷哪一句。由 Bot 擁有；Bot 以外只透過 Job 關閉。
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._open: defaultdict[str, list[Turn]] = defaultdict(list)
+        self._failed: dict[str, Turn] = {}
+
+    def open(self, chat_id: str, turn: Turn) -> None:
+        """登記一句等待中的話；已經登記過就不動。"""
+        with self._lock:
+            if turn not in self._open[chat_id]:
+                self._open[chat_id].append(turn)
+
+    def close(self, chat_id: str, turn: Turn) -> None:
+        """這句話做完了，或沒有輪到就放棄了；沒有登記過也可以呼叫。"""
+        with self._lock:
+            if turn in self._open[chat_id]:
+                self._open[chat_id].remove(turn)
+
+    def waiting(self, chat_id: str) -> list[Turn]:
+        """還能中斷的各輪，舊到新。"""
+        with self._lock:
+            return [t for t in self._open[chat_id] if not t.cancelled]
+
+    def interrupt(self, chat_id: str, turn: Turn | None = None) -> bool:
+        """中斷 turn，沒有指定就中斷最近的一句；有中斷到時回傳 True。
+
+        turn 已經有結果但正在重新生成（/retry）時，中斷重新生成的那一輪，但回傳 False：還要從故事刪除。
+        """
+        waiting = self.waiting(chat_id)
+        if turn is None:
+            return bool(waiting) and waiting[-1].cancel()
+        if turn.cancel():
+            return True
+        if turn.id is not None:
+            for t in waiting:
+                if t.id == turn.id:
+                    t.cancel()
+        return False
+
+    def failed(self, chat_id: str, turn: Turn) -> None:
+        """turn 沒有得到回覆，故事裡沒有它：下一次 /undo 收回的是它。"""
+        with self._lock:
+            self._failed[chat_id] = turn
+
+    def answered(self, chat_id: str) -> None:
+        with self._lock:
+            self._failed.pop(chat_id, None)
+
+    def take_failed(self, chat_id: str, turn: Turn | None = None) -> Turn | None:
+        """要收回的是那句沒有得到回覆的話（沒有指定 turn 就是最近的）時，取出它。"""
+        with self._lock:
+            failed = self._failed.get(chat_id)
+            if failed and turn in (None, failed):
+                return self._failed.pop(chat_id)
+            return None

@@ -6,42 +6,17 @@
 import asyncio
 import logging
 from collections import deque
-from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from .bot import (
-    MAX_VOICE_BYTES,
-    MAX_VOICE_SECONDS,
-    Bot,
-    Job,
-    Kind,
-    Player,
-    Reply,
-    Unheard,
-)
+from .bot import Bot, Job, Kind, Picture, Player, Reply, Voice
 from .media import Media
 from .story import Beat
 from .turn import Turn
 from .turn_queue import TurnQueue
 
 log = logging.getLogger(__name__)
-
-# 語音訊息的 content type → 轉文字服務的格式名稱。Telegram 與 Discord 的語音訊息都是 ogg
-AUDIO_FORMATS = {"audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/x-m4a": "m4a", "audio/wav": "wav", "audio/webm": "webm"}
-
-
-def audio_format(content_type: str | None) -> str:
-    return AUDIO_FORMATS.get((content_type or "").split(";")[0].strip(), "ogg")
-
-
-def check_voice(seconds: float | None, size: int | None) -> None:
-    """平台給的長度與檔案大小（不知道就是 None）；超過時丟 Unheard，不用下載。"""
-    if (seconds or 0) > MAX_VOICE_SECONDS:
-        raise Unheard(f"語音太長了，最長 {MAX_VOICE_SECONDS} 秒")
-    if (size or 0) > MAX_VOICE_BYTES:
-        raise Unheard(f"語音檔太大了，最大 {MAX_VOICE_BYTES // 1_000_000}MB")
 
 
 class Platform[Place](Protocol):
@@ -109,22 +84,11 @@ class ChannelSession[Place]:
                 log.warning("%s refuse failed", self.platform.name, exc_info=True)
         return False
 
-    async def handle(self, place: Place, text: str, player: Player, said: Any | None = None) -> None:
-        """處理玩家的一則訊息。said 是那則訊息的參照，收回這一輪時會交給 Platform.delete。"""
-        await self._take(place, text, player, said)
+    async def handle(self, place: Place, message: str | Voice | Picture, player: Player, said: Any | None = None) -> None:
+        """處理玩家的一則訊息：文字、語音或 /avatar、/portrait 附的圖。平台只負責把事件翻成這三種之一。
 
-    async def hear(
-        self, place: Place, record: Callable[[], Awaitable[tuple[bytes, str]]], player: Player, said: Any | None = None
-    ) -> None:
-        """處理玩家的語音訊息：先排好位置，再轉成文字並顯示聽到的內容，之後和打字一樣。
-
-        record 下載語音，回傳（音檔, audio_format 的格式名稱）；不能用時丟 Unheard。
+        said 是那則訊息的參照，收回這一輪時會交給 Platform.delete。
         """
-        await self._take(place, record, player, said)
-
-    async def _take(
-        self, place: Place, said_as: str | Callable[[], Awaitable[tuple[bytes, str]]], player: Player, said: Any | None
-    ) -> None:
         if not await self.admit(place, player):
             return
         cid = self.platform.chat_id(place)
@@ -136,20 +100,26 @@ class ChannelSession[Place]:
             # 在工作執行緒裡呼叫：排進 event loop 並等它送完，維持段落順序
             asyncio.run_coroutine_threadsafe(self.platform.send(place, beats, shown.reply), loop).result()
 
+        def start(job: Job) -> Reply:
+            if job.heard and not shown.turn.cancelled:
+                # 讓玩家確認聽到了什麼；送不出去也照樣回覆
+                show = self.platform.send(place, [Beat(None, f"🎤 {job.heard}")], shown.heard)
+                try:
+                    asyncio.run_coroutine_threadsafe(show, loop).result()
+                except Exception:
+                    log.warning("%s show heard failed", self.platform.name, exc_info=True)
+            return job.run()
+
         try:
-            if isinstance(said_as, str):
-                job = self.bot.receive(said_as, cid, emit, player, shown.turn)
-            else:
-                job = None
-                self.bot.start_hearing(cid, shown.turn)
-            # 先排好位置再顯示「正在輸入」與轉文字：都要連網，快慢不一，後到的訊息會插隊
-            with self._queue.enter(cid, job.waits if job else True) as run:
-                async with self.platform.typing(place):
-                    if job is None:
-                        job = await self._listen(place, shown, said_as, emit, player)
-                    reply = await run(job.run)
-                    if reply.rest:
-                        reply = await self._queue.make(reply.rest)
+            with self.bot.receive(message, cid, emit, player, shown.turn) as job:
+                # 先排好位置再顯示「正在輸入」、下載與轉文字：都要連網，快慢不一，後到的訊息會插隊
+                with self._queue.enter(cid, job.waits) as run:
+                    async with self.platform.typing(place):
+                        reply = await job.prepare(self._queue.listen) if job.prepare else None
+                        if reply is None:
+                            reply = await run(lambda: start(job))
+                        if reply.rest:
+                            reply = await self._queue.make(reply.rest)
             match reply.kind:
                 case Kind.CANCELLED:
                     await self._withdraw(place, shown)
@@ -169,56 +139,8 @@ class ChannelSession[Place]:
                     await self.platform.send(place, reply.beats)
                 case Kind.STORY | Kind.RETRY | Kind.MEDIA:
                     await self._finish(place, shown, reply)
-        except Unheard as e:
-            self._drop(shown)
-            self.bot.give_up(cid, shown.turn)
-            await self._tell(place, f"（{e}）")
         except Exception:
             log.exception("%s handle failed", self.platform.name)
-            self.bot.give_up(cid, shown.turn)
-
-    async def _listen(
-        self,
-        place: Place,
-        shown: _Shown,
-        record: Callable[[], Awaitable[tuple[bytes, str]]],
-        emit: Callable[[list[Beat]], None],
-        player: Player,
-    ) -> Job:
-        """下載並轉成文字（不用等輪到）；回傳的 Job 輪到時先顯示聽到的內容，再和打字一樣回覆。"""
-        cid, turn = self.platform.chat_id(place), shown.turn
-        audio, kind = await record()
-        if turn.cancelled:
-            # 轉文字期間被 /undo 或刪除訊息收回了
-            self.bot.give_up(cid, turn)
-            return Job(lambda: Reply([], Kind.CANCELLED), waits=False)
-        text = await self._queue.listen(lambda: self.bot.hear(cid, audio, kind))
-        job = self.bot.spoken(text, cid, emit, player, turn)
-        loop = asyncio.get_running_loop()
-
-        def run() -> Reply:
-            if not turn.cancelled:
-                # 只是讓玩家確認，送不出去也照樣回覆
-                show = self.platform.send(place, [Beat(None, f"🎤 {text}")], shown.heard)
-                try:
-                    asyncio.run_coroutine_threadsafe(show, loop).result()
-                except Exception:
-                    log.warning("%s show heard failed", self.platform.name, exc_info=True)
-            return job.run()
-
-        return Job(run)
-
-    async def _tell(self, place: Place, text: str) -> None:
-        try:
-            await self.platform.send(place, [Beat(None, text)])
-        except Exception:
-            log.warning("%s notice failed", self.platform.name, exc_info=True)
-
-    async def in_turn[D, T](self, place: Place, load: Callable[[], Awaitable[D]], work: Callable[[D], T]) -> T:
-        """先排好位置再 load（例如下載附圖），等這個聊天前面的話都做完才執行 work。"""
-        with self._queue.enter(self.platform.chat_id(place)) as run:
-            data = await load()
-            return await run(lambda: work(data))
 
     async def said_deleted(self, place: Place, said: Any) -> None:
         """玩家在平台上刪掉自己的訊息：它是最近的一輪就一併收回，不是就不動。"""

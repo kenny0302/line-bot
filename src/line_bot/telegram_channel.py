@@ -7,12 +7,13 @@ import time
 from collections import defaultdict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from functools import partial
 
 import httpx
 
-from .bot import Bot, Player, Unheard, menu
+from .bot import Bot, Player, Voice, menu
 from .media import Media, MediaKind
-from .session import ChannelSession, audio_format, check_voice
+from .session import ChannelSession
 from .story import Beat
 
 log = logging.getLogger(__name__)
@@ -255,17 +256,8 @@ class TelegramChannel:
         await self.session.handle(target, text, Player(str(user["id"]), display_name(user)), said)
 
     async def hear(self, target: Target, voice: dict, user: dict, said: int | None = None) -> None:
-        async def record() -> tuple[bytes, str]:
-            check_voice(voice.get("duration"), voice.get("file_size"))
-            try:
-                data = await self.api.download(voice["file_id"])
-            except TelegramError as e:
-                log.warning("telegram voice download failed: %s", e)
-                raise Unheard("語音下載失敗，請再傳一次") from None
-            check_voice(None, len(data))
-            return data, audio_format(voice.get("mime_type"))
-
-        await self.session.hear(target, record, Player(str(user["id"]), display_name(user)), said)
+        note = Voice(voice.get("duration"), voice.get("file_size"), voice.get("mime_type"), partial(self.api.download, voice["file_id"]))
+        await self.session.handle(target, note, Player(str(user["id"]), display_name(user)), said)
 
     # --- Platform：給 ChannelSession 用 ---
 

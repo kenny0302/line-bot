@@ -17,10 +17,10 @@ from test_telegram import PRIVATE, message
 from test_telegram import make as make_telegram
 
 from line_bot.app import build_ears
-from line_bot.bot import MAX_VOICE_BYTES, MAX_VOICE_SECONDS, Player, Unheard
+from line_bot.bot import MAX_VOICE_BYTES, MAX_VOICE_SECONDS, Player, Voice, audio_format
 from line_bot.config import Settings
 from line_bot.openrouter import OpenRouter, ServiceError
-from line_bot.session import ChannelSession, audio_format
+from line_bot.session import ChannelSession
 from line_bot.store import StoryStore
 from line_bot.turn_queue import MAKERS
 
@@ -75,9 +75,9 @@ def room(tmp_path, llm):
             room.recorded = True
             if downloaded:
                 await downloaded.wait()
-            return words.encode(), kind
+            return words.encode()
 
-        await session.hear(None, record, KENNY, ref)
+        await session.handle(None, Voice(3, 100, f"audio/{kind}", record), KENNY, ref)
 
     async def type(text):
         ref = await screen.post(text)
@@ -161,9 +161,9 @@ def test_voice_that_was_not_heard_is_told_and_leaves_the_story_alone(room, ears,
 
 def test_voice_that_could_not_be_downloaded_is_told(room):
     async def broken():
-        raise Unheard("語音下載失敗，請再傳一次")
+        raise ConnectionError("down")
 
-    asyncio.run(room.session.hear(None, broken, KENNY))
+    asyncio.run(room.session.handle(None, Voice(3, 100, "audio/ogg", broken), KENNY))
     assert room.shown() == ["（語音下載失敗，請再傳一次）"] and room.bot.ears.calls == []
 
 
@@ -198,7 +198,7 @@ def test_voice_message_deleted_before_it_is_heard_is_never_heard(room):
 
     asyncio.run(run())
     assert room.bot.ears.calls == [] and room.shown() == ["早安", "1上", "1下"]
-    assert room.bot._open["c"] == []
+    assert room.bot.turns.waiting("c") == []
 
 
 @pytest.mark.parametrize("llm", [Stuck()])
