@@ -3,7 +3,7 @@
 用法：uv run python scripts/mutate.py [--timeout 秒] MUTANTS.json [pytest 參數...]
 MUTANTS.json 用 - 表示從 stdin 讀，格式：
   {"mutant 名稱": [["src/檔案.py", "原字串", "替換字串"], ...], ...}
-每個原字串在檔案裡必須剛好出現一次。
+每個原字串在檔案裡必須剛好出現一次，替換字串要和它不同；跑任何測試之前先全部檢查。
 
 在暫存副本裡執行，不會動到工作目錄。先跑一次沒改過的測試，沒全過就不判定（結束碼 2）。
 結果只有「抓到」算數，其他都讓結束碼為 1：
@@ -36,6 +36,23 @@ def copy_project(to: Path) -> None:
             shutil.copy2(name, to / name)
 
 
+def problems(root: Path, mutants: dict[str, list[list[str]]]) -> list[str]:
+    """寫錯的 mutant：原字串不是剛好一次、或替換後沒有變。同一個 mutant 的多處修改依序套用。"""
+    found = []
+    for name, edits in mutants.items():
+        texts: dict[Path, str] = {}
+        for path, old, new in edits:
+            p = root / path
+            text = texts.setdefault(p, p.read_text(encoding="utf-8") if p.is_file() else "")
+            if text.count(old) != 1:
+                found.append(f"{name}: {path} 裡的原字串出現 {text.count(old)} 次，應為 1 次")
+            elif old == new:
+                found.append(f"{name}: {path} 的替換字串和原字串相同")
+            else:
+                texts[p] = text.replace(old, new)
+    return found
+
+
 def run_tests(root: Path, args: list[str], timeout: float | None) -> tuple[int | None, str]:
     """回傳（pytest 結束碼，逾時是 None；最後一行輸出）。"""
     # PYTHONPATH 排在 .venv 裡指向原始目錄的路徑前面，測到的才是副本
@@ -62,6 +79,9 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="mutate-") as tmp:
         root = Path(tmp).resolve()
         copy_project(root)
+        if wrong := problems(root, mutants):
+            print("\n".join(wrong), file=sys.stderr)
+            return 2
         started = time.monotonic()
         code, last = run_tests(root, pytest_args, None)
         if code != PASSED:
@@ -76,9 +96,6 @@ def main() -> int:
                 p = root / path
                 text = p.read_text(encoding="utf-8")
                 originals.setdefault(p, text)
-                if text.count(old) != 1:
-                    print(f"{name}: {path} 裡的原字串出現 {text.count(old)} 次，應為 1 次", file=sys.stderr)
-                    return 2
                 p.write_text(text.replace(old, new), encoding="utf-8", newline="\n")
             code, last = run_tests(root, pytest_args, timeout)
             for p, text in originals.items():

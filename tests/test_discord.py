@@ -98,7 +98,7 @@ def make(tmp_path, **kw):
 
 
 @pytest.mark.parametrize("private", [False, True])
-@pytest.mark.parametrize("speaker", [None, "久遠", "長" * 3000])
+@pytest.mark.parametrize("speaker", [None, "久遠", "長" * 3000], ids=["narrator", "name", "huge-name"])
 @pytest.mark.parametrize("length", [MAX_TEXT - 1, MAX_TEXT, MAX_TEXT * 2 + 500])
 def test_long_beats_are_split_without_losing_text(tmp_path, private, speaker, length):
     dc, ch = make(tmp_path)

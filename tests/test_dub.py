@@ -125,7 +125,7 @@ def test_subtitle_is_shown_only_while_the_line_is_spoken(tmp_path):
     assert changed(0.5) < 20 and changed(2) > 200 and changed(4.5) < 20
 
 
-@pytest.mark.parametrize(("text", "rows"), [("短句", 1), ("這句很長" * 8, 2), ("", 0)])
+@pytest.mark.parametrize(("text", "rows"), [("短句", 1), ("這句很長" * 8, 2), ("", 0)], ids=["short", "long", "empty"])
 def test_caption_wraps_inside_the_picture(tmp_path, text, rows):
     out = tmp_path / "c.png"
     dub.caption(text, (720, 416), out)

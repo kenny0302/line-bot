@@ -37,6 +37,17 @@ async def async_sleep(seconds, result=None):
 time.sleep, asyncio.sleep = sleep, async_sleep
 
 
+# 測試名稱的長度上限。pytest 把名稱放進環境變數 PYTEST_CURRENT_TEST，Windows 的環境變數最長 32767 字元
+LONGEST_ID = 200
+
+
+def pytest_collection_modifyitems(items):
+    long = [item.nodeid for item in items if len(item.nodeid) > LONGEST_ID]
+    if long:
+        names = "\n".join(f"  {nodeid[:120]}…（{len(nodeid)} 字）" for nodeid in long)
+        raise pytest.UsageError(f"測試名稱超過 {LONGEST_ID} 字，在 Windows 上會出錯；parametrize 加上 ids=[...]：\n{names}")
+
+
 @pytest.fixture(autouse=True)
 def no_real_waiting():
     """在別的執行緒等待時，例外可能沒有人看到：結束時再檢查一次。"""

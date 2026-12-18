@@ -110,6 +110,13 @@ def test_mutants_are_judged_by_what_the_tests_did(project, new, verdict, code):
     assert (project / "src/calc.py").read_bytes() == before
 
 
+@pytest.mark.parametrize("old, new", [("    return a + b", "    return a + b"), ("a", "b")], ids=["unchanged", "not-unique"])
+def test_wrong_mutants_stop_the_run_before_any_test(project, old, new):
+    mutants = json.dumps({"good": [["src/calc.py", "    return a + b", "    return a - b"]], "bad": [["src/calc.py", old, new]]})
+    r = run(project, sys.executable, str(REPO / "scripts/mutate.py"), "-", stdin=mutants)
+    assert r.returncode == 2 and r.stdout == "" and "bad:" in r.stderr and "good" not in r.stderr, r.stdout + r.stderr
+
+
 def test_mutants_are_not_judged_when_the_tests_already_fail(project):
     test = project / "tests/test_calc.py"
     write(test, test.read_text(encoding="utf-8").replace("== 3", "== 4"))

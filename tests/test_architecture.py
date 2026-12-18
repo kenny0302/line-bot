@@ -70,3 +70,15 @@ def test_store_methods_are_called_only_by_their_owner():
         if name in OWNED and path.name != OWNED[name][0]
     ]
     assert not violations, "\n".join(violations)
+
+
+def test_only_the_bot_touches_open_turns():
+    """哪幾句還能被 /undo 中斷由 Bot 一處決定；其他地方登記或放棄 turn，就會像 62f99a5 之前那樣漏掉。"""
+    violations = [
+        f"{path.relative_to(SRC.parent)}:{node.lineno} 用了 .turns：改用 Bot.receive 回傳的 Job（用 with 包住，結束時自動放棄）"
+        for path in SRC.rglob("*.py")
+        if path.name != "bot.py"
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), str(path)))
+        if isinstance(node, ast.Attribute) and node.attr == "turns"
+    ]
+    assert not violations, "\n".join(violations)
