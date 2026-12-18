@@ -7,9 +7,9 @@ import logging
 import discord
 from discord import app_commands
 
-from .bot import Bot, Command, Player, menu
+from .bot import Bot, Command, Player, Unheard, menu
 from .media import Media
-from .session import ChannelSession
+from .session import ChannelSession, audio_format, check_voice
 from .story import Beat
 
 log = logging.getLogger(__name__)
@@ -97,7 +97,12 @@ class DiscordChannel:
 
         @client.event
         async def on_message(message: discord.Message):
-            if message.author.bot or message.webhook_id or not message.content.strip():
+            if message.author.bot or message.webhook_id:
+                return
+            if voice := next((a for a in message.attachments if a.is_voice_message()), None):
+                await self.hear(message.channel, voice, message.author, message)
+                return
+            if not message.content.strip():
                 return
             text = message.content.strip()
             command, _, name = text.partition(" ")
@@ -157,6 +162,19 @@ class DiscordChannel:
 
     async def handle(self, channel, text: str, user: discord.abc.User, said: discord.Message | None = None) -> None:
         await self.session.handle(channel, text, player(user), said)
+
+    async def hear(self, channel, voice: discord.Attachment, user: discord.abc.User, said: discord.Message | None = None) -> None:
+        async def record() -> tuple[bytes, str]:
+            # 長度是傳送的那一端自己填的，大小才可靠
+            check_voice(voice.duration, voice.size)
+            try:
+                data = await voice.read()
+            except discord.HTTPException as e:
+                log.warning("discord voice download failed: %s", e)
+                raise Unheard("語音下載失敗，請再傳一次") from None
+            return data, audio_format(voice.content_type)
+
+        await self.session.hear(channel, record, player(user), said)
 
     # --- Platform：給 ChannelSession 用 ---
 

@@ -10,6 +10,8 @@ from contextlib import contextmanager
 WORKERS = 32
 # 同時最多製作幾件圖片、語音與影片。同一支影片重複下指令時，等它拍完的也各佔一個，所以不能太少
 MAKERS = 32
+# 同時轉幾段語音：一段約一秒，和製作分開，影片做得再多也不會讓玩家的語音等著
+LISTENERS = 4
 
 
 class TurnQueue:
@@ -20,6 +22,7 @@ class TurnQueue:
         self._threads = ThreadPoolExecutor(WORKERS, thread_name_prefix="bot")
         # 一件要做幾十秒到幾分鐘：分開算，做得再多也不會佔掉對話的執行緒
         self._makers = ThreadPoolExecutor(MAKERS, thread_name_prefix="maker")
+        self._listeners = ThreadPoolExecutor(LISTENERS, thread_name_prefix="listener")
         self._lines: defaultdict[str, deque[asyncio.Event]] = defaultdict(deque)
 
     @contextmanager
@@ -53,3 +56,7 @@ class TurnQueue:
     async def make[T](self, work: Callable[[], T]) -> T:
         """執行要做很久的 work，不佔任何聊天的順序；同時做的太多時等前面的做完。"""
         return await asyncio.get_running_loop().run_in_executor(self._makers, work)
+
+    async def listen[T](self, work: Callable[[], T]) -> T:
+        """執行語音轉文字，不佔任何聊天的順序。"""
+        return await asyncio.get_running_loop().run_in_executor(self._listeners, work)

@@ -59,6 +59,7 @@ class Settings:
     image_model: str | None = None
     sound_model: str | None = None
     sound_voice: str | None = None
+    transcribe_model: str | None = None
     video_model: str | None = None
     video_daily_limit: int = 10
     discord_token: str | None = None
@@ -77,9 +78,11 @@ class Settings:
         turns = int(_env("CHAT_HISTORY_TURNS") or 10)
         if turns < 1:
             raise RuntimeError("CHAT_HISTORY_TURNS 必須為正整數")
-        image_model, sound_model = _env("IMAGE_MODEL"), _env("SOUND_MODEL")
-        if (image_model or sound_model) and "openrouter.ai" not in (_env("LLM_BASE_URL") or ""):
-            raise RuntimeError("IMAGE_MODEL、SOUND_MODEL 只支援 OpenRouter：LLM_BASE_URL 要是 https://openrouter.ai/api/v1")
+        image_model, sound_model, transcribe_model = _env("IMAGE_MODEL"), _env("SOUND_MODEL"), _env("TRANSCRIBE_MODEL")
+        if (image_model or sound_model or transcribe_model) and "openrouter.ai" not in (_env("LLM_BASE_URL") or ""):
+            raise RuntimeError(
+                "IMAGE_MODEL、SOUND_MODEL、TRANSCRIBE_MODEL 只支援 OpenRouter：LLM_BASE_URL 要是 https://openrouter.ai/api/v1"
+            )
         if sound_model and not sound_model.startswith("fish-audio/"):
             raise RuntimeError("SOUND_MODEL 只支援 Fish Audio 的模型（fish-audio/ 開頭）：角色的聲音是它的")
         video_model, video_daily_limit = _env("VIDEO_MODEL"), int(_env("VIDEO_DAILY_LIMIT") or 10)
@@ -94,6 +97,7 @@ class Settings:
             image_model=image_model,
             sound_model=sound_model,
             sound_voice=_env("SOUND_VOICE"),
+            transcribe_model=transcribe_model,
             discord_token=discord_token,
             telegram_token=telegram_token,
             telegram_allowed_users=allowed,

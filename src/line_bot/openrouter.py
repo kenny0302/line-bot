@@ -1,8 +1,9 @@
-"""OpenRouter 的繪圖、語音、影片服務：組請求、辨認回應、等影片做好。要做什麼、做幾次由 Studio 決定。"""
+"""OpenRouter 的繪圖、語音、影片與語音轉文字服務：組請求、辨認回應、等影片做好。要做什麼、做幾次由 Studio 決定。"""
 
 import base64
 import json
 import logging
+import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -21,6 +22,10 @@ LONGEST_CLIP = 15
 POLL_SECONDS = 5
 VIDEO_PATIENCE = 600
 DOWNLOAD_ATTEMPTS = 3
+# 玩家說的是中文
+HEARD_LANGUAGE = "zh"
+# Fish 的轉寫結果夾著說話人與語氣的標記，例如 <|speaker:0|>、[语气平静]
+_MARKS = re.compile(r"<\|[^|>]*\|>|\[[^\[\]]*\]")
 
 _sleep = time.sleep
 
@@ -78,9 +83,11 @@ class OpenRouter:
         image_model: str | None,
         sound_model: str | None,
         video_model: str | None,
+        transcribe_model: str | None = None,
         transport: httpx.BaseTransport | None = None,
     ):
         self.image_model, self.sound_model, self.video_model = image_model, sound_model, video_model
+        self.transcribe_model = transcribe_model
         self._client = httpx.Client(
             base_url=base_url,
             headers={"Authorization": f"Bearer {api_key}"},
@@ -114,6 +121,23 @@ class OpenRouter:
             log.warning("unexpected speech response: %.300s", response.text)
             raise ServiceError(retry=True, billed=True)
         return response.content
+
+    def transcribe(self, audio: bytes, audio_format: str) -> str:
+        """語音 → 文字，字形照模型給的；沒有聽到說話是空字串。audio_format 例如 ogg、mp3。"""
+        body = {
+            "model": self.transcribe_model,
+            "input_audio": {"data": base64.b64encode(audio).decode(), "format": audio_format},
+            "language": HEARD_LANGUAGE,
+        }
+        response = self._post("audio/transcriptions", body)
+        try:
+            text = response.json()["text"]
+            if not isinstance(text, str):
+                raise TypeError(type(text))
+        except (ValueError, KeyError, TypeError):
+            log.warning("unexpected transcription response: %.300s", response.text)
+            raise ServiceError(billed=True) from None
+        return " ".join(_MARKS.sub(" ", text).split())
 
     def order_video(self, prompt: str, frame: str, seconds: int) -> bytes:
         """從開頭圖 frame（data URL）開始拍；回傳訂單，交給 collect_video 等它做好。"""

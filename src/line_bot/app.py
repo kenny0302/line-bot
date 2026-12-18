@@ -15,6 +15,7 @@ from .content import Library
 from .llm import Provider
 from .media import Studio
 from .memory import LongTermMemory, NullMemory
+from .openrouter import OpenRouter
 from .store import StoryStore
 from .window import ContextWindow
 
@@ -44,6 +45,14 @@ def build_studio(s: Settings, provider: Provider) -> Studio | None:
         portrait_dir=s.data_dir / "portraits",
         stage_dir=s.data_dir / "stages",
         film_dir=s.data_dir / "films",
+    )
+
+
+def build_ears(s: Settings) -> OpenRouter | None:
+    if not s.transcribe_model:
+        return None
+    return OpenRouter(
+        s.llm_base_url, s.llm_api_key, image_model=None, sound_model=None, video_model=None, transcribe_model=s.transcribe_model
     )
 
 
@@ -81,6 +90,7 @@ def create_app(settings: Settings | None = None, bot: Bot | None = None) -> Fast
             portrait_dir=s.data_dir / "portraits",
             studio=build_studio(s, provider),
             video_daily_limit=s.video_daily_limit,
+            ears=build_ears(s),
         )
         chronicler.catch_up()
     @asynccontextmanager

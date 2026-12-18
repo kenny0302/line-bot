@@ -11,6 +11,7 @@ from enum import Enum
 from functools import partial
 from itertools import zip_longest
 from pathlib import Path
+from typing import Protocol
 
 from . import story as st
 from .avatars import (
@@ -28,12 +29,13 @@ from .content import Library
 from .llm import Message, Provider, Refused
 from .media import VOICES, Commission, Media, MediaError, Studio, find_voice
 from .memory import LongTermMemory
+from .openrouter import ServiceError
 from .screenplay import FILM_BEFORE, Stage
 from .store import Story, StoryStore
 from .story import Beat
 from .turn import Cancelled, Turn
 from .window import ContextWindow
-from .zh import traditional_stream
+from .zh import to_traditional, traditional_stream
 
 log = logging.getLogger(__name__)
 
@@ -56,6 +58,9 @@ MEMORY_LIMIT = 12
 CHAPTER_LIMIT = 2
 # 搜尋記憶時附上上一段回覆結尾的字數
 QUERY_CONTEXT = 200
+# 玩家的語音訊息最長幾秒、檔案最大多少：音檔整個放進記憶體再送出去轉文字
+MAX_VOICE_SECONDS = 120
+MAX_VOICE_BYTES = 5_000_000
 # 串流在送出任何段落前失敗時的總嘗試次數
 STREAM_ATTEMPTS = 2
 
@@ -233,6 +238,14 @@ class _Command:
         self._bot.stories.release_video(self._day)
 
 
+class Ears(Protocol):
+    def transcribe(self, audio: bytes, audio_format: str) -> str: ...
+
+
+class Unheard(Exception):
+    """語音沒有變成文字；訊息是給玩家看的原因。"""
+
+
 class Bot:
     def __init__(
         self,
@@ -247,6 +260,7 @@ class Bot:
         portrait_dir: Path | None = None,
         studio: Studio | None = None,
         video_daily_limit: int = 10,
+        ears: Ears | None = None,
     ):
         self.llm = llm
         self.stories = stories
@@ -263,11 +277,34 @@ class Bot:
         self.studio = studio
         # 每天最多做幾段影片，所有聊天共用
         self.video_daily_limit = video_daily_limit
+        # 把玩家的語音訊息轉成文字；None 表示沒有開啟
+        self.ears = ears
         # 同一個故事同時只有一處在改。先後順序由呼叫端排好（TurnQueue），鎖不保證先到先得
         self._locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
         # 每個聊天空間等待中與生成中的各輪（舊到新），以及最近一句沒有得到回覆的話
         self._open: defaultdict[str, list[Turn]] = defaultdict(list)
         self._failed: dict[str, Turn] = {}
+
+    def start_hearing(self, chat_id: str, turn: Turn) -> None:
+        """語音訊息一到就呼叫（不會等待）：登記這一輪，轉文字期間也能被 /undo 中斷。沒有開啟語音輸入時丟 Unheard。
+
+        之後依序呼叫 hear、spoken；中途放棄時呼叫 give_up。
+        """
+        if not self.ears:
+            raise Unheard("這個 bot 沒有開啟語音輸入（TRANSCRIBE_MODEL 沒有設定），請用打字")
+        self.expect(chat_id, turn)
+
+    def hear(self, chat_id: str, audio: bytes, audio_format: str) -> str:
+        """玩家的語音訊息 → 繁體中文的文字。聽不出內容時丟 Unheard。"""
+        assert self.ears
+        try:
+            text = self.ears.transcribe(audio, audio_format)
+        except ServiceError as e:
+            raise Unheard(f"語音沒有轉成文字：{e}") from None
+        if not text:
+            raise Unheard("沒有聽到說話的內容，請再說一次或用打字")
+        s = self.stories.active(chat_id)
+        return to_traditional(text, s.card.names() if s else ())
 
     def respond(
         self,
@@ -296,7 +333,7 @@ class Bot:
         head, _, arg = text.partition(" ")
         cmd = ALIASES.get(head.lower())
         if cmd is None:
-            self._expect(chat_id, turn)
+            self.expect(chat_id, turn)
             return Job(lambda: self.chat(text, chat_id, emit, self.player_name(chat_id, player), turn))
         req = Request(chat_id, arg.strip(), player, emit, turn)
         handler = cmd.handler
@@ -307,7 +344,13 @@ class Bot:
             return Job(lambda: reply, waits=False)
         return Job(lambda: handler(self, req), waits=not cmd.views(req))
 
-    def _expect(self, chat_id: str, turn: Turn) -> None:
+    def spoken(
+        self, text: str, chat_id: str, emit: Callable[[list[Beat]], None], player: Player | None, turn: Turn
+    ) -> Job:
+        """語音轉成的文字：一律是故事裡說的話，像指令也不執行。turn 已經由 start_hearing 登記。"""
+        return Job(lambda: self.chat(text, chat_id, emit, self.player_name(chat_id, player), turn))
+
+    def expect(self, chat_id: str, turn: Turn) -> None:
         self._open[chat_id].append(turn)
 
     def give_up(self, chat_id: str, turn: Turn) -> None:
@@ -514,7 +557,7 @@ class Bot:
     def _taking(self, chat_id: str, turn: Turn) -> Iterator[None]:
         """做這一輪的期間不讓別人改這個故事；等待中、生成中都可以被 undo 取消。"""
         if turn not in self._open[chat_id]:
-            self._expect(chat_id, turn)
+            self.expect(chat_id, turn)
         try:
             with self._locks[chat_id]:
                 yield
@@ -784,14 +827,14 @@ COMMANDS: dict[str, Command] = {
             lambda b, r: b.chat(CONTINUE, r.chat_id, r.emit, turn=r.turn),
             "你暫不行動，讓角色們推進劇情",
             "你暫不行動，讓角色們自己推進劇情",
-            at_once=lambda b, r: b._expect(r.chat_id, r.turn),
+            at_once=lambda b, r: b.expect(r.chat_id, r.turn),
         ),
         Command(
             "retry",
             lambda b, r: b.regenerate(r.chat_id, r.emit, r.turn),
             "對上一段回覆不滿意，重新生成",
             "對上一段回覆不滿意，重新生成（你說的那句不變）",
-            at_once=lambda b, r: b._expect(r.chat_id, r.turn),
+            at_once=lambda b, r: b.expect(r.chat_id, r.turn),
         ),
         Command(
             "undo",

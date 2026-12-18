@@ -10,9 +10,9 @@ from dataclasses import dataclass
 
 import httpx
 
-from .bot import Bot, Player, menu
+from .bot import Bot, Player, Unheard, menu
 from .media import Media, MediaKind
-from .session import ChannelSession
+from .session import ChannelSession, audio_format, check_voice
 from .story import Beat
 
 log = logging.getLogger(__name__)
@@ -47,6 +47,8 @@ class TelegramError(Exception):
 
 class TelegramAPI:
     def __init__(self, token: str, transport: httpx.AsyncBaseTransport | None = None):
+        # 使用者傳來的檔案在另一個路徑
+        self._files = f"https://api.telegram.org/file/bot{token}/"
         self._client = httpx.AsyncClient(
             base_url=f"https://api.telegram.org/bot{token}/",
             timeout=httpx.Timeout(POLL_TIMEOUT + 15, connect=10),
@@ -70,6 +72,18 @@ class TelegramAPI:
                 raise TelegramError(data.get("error_code", response.status_code), data.get("description", ""))
             # 被限速：等 Telegram 指定的秒數再送
             await _sleep(retry_after + 1)
+
+    async def download(self, file_id: str) -> bytes:
+        """下載使用者傳來的檔案（Bot API 最大 20MB）。"""
+        path = (await self.call("getFile", file_id=file_id)).get("file_path")
+        if not path:
+            raise TelegramError(0, "getFile 沒有給檔案路徑")
+        try:
+            response = await self._client.get(self._files + path)
+            response.raise_for_status()
+        except httpx.HTTPError as e:
+            raise TelegramError(0, type(e).__name__) from None
+        return response.content
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -211,17 +225,21 @@ class TelegramChannel:
         if not msg:
             return
         user = msg.get("from") or {}
+        voice = msg.get("voice")
         text = (msg.get("text") or msg.get("caption") or "").strip()
-        if not text or not user or user.get("is_bot"):
-            return
-        text = self._own_command(text)
-        if text is None:
+        if not (text or voice) or not user or user.get("is_bot"):
             return
         chat = msg["chat"]
         private = chat.get("type") == "private"
         # 群組的回覆串也帶 message_thread_id，要有 is_topic_message 才是 topic；私訊沒有回覆串
         topic = msg.get("message_thread_id") if private or msg.get("is_topic_message") else None
-        await self.handle(Target(chat["id"], topic, private), text, user, msg.get("message_id"))
+        target = Target(chat["id"], topic, private)
+        if voice:
+            await self.hear(target, voice, user, msg.get("message_id"))
+            return
+        text = self._own_command(text)
+        if text is not None:
+            await self.handle(target, text, user, msg.get("message_id"))
 
     def _own_command(self, text: str) -> str | None:
         """群組裡指令會寫成 /play@botname：去掉自己的名字；指給別的 bot 的回傳 None。"""
@@ -235,6 +253,19 @@ class TelegramChannel:
 
     async def handle(self, target: Target, text: str, user: dict, said: int | None = None) -> None:
         await self.session.handle(target, text, Player(str(user["id"]), display_name(user)), said)
+
+    async def hear(self, target: Target, voice: dict, user: dict, said: int | None = None) -> None:
+        async def record() -> tuple[bytes, str]:
+            check_voice(voice.get("duration"), voice.get("file_size"))
+            try:
+                data = await self.api.download(voice["file_id"])
+            except TelegramError as e:
+                log.warning("telegram voice download failed: %s", e)
+                raise Unheard("語音下載失敗，請再傳一次") from None
+            check_voice(None, len(data))
+            return data, audio_format(voice.get("mime_type"))
+
+        await self.session.hear(target, record, Player(str(user["id"]), display_name(user)), said)
 
     # --- Platform：給 ChannelSession 用 ---
 
