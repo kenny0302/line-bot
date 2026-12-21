@@ -3,9 +3,9 @@
 import logging
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 
-from .card import Card
+from .card import PLAYER, Card, Traits
 from .llm import Message, Provider, Refused
 from .story import object_schema, transcript
 
@@ -43,12 +43,13 @@ LOOK_SCHEMA = {
 
 LOOK_SYSTEM = "你是日本動畫的角色設計師，替每個角色定下固定的外觀。"
 
-OUTFIT_SCHEMA = object_schema({"look": "玩家的手與袖子，英文"})
-# 這一句會接在每段鏡頭的提示詞裡，而且玩家可以用 /mylook 決定內容：不讓它變成一大段
+PLAYER_LOOK_SCHEMA = object_schema({"look": "玩家的手與袖子，英文"})
+# 這一句會接在每段鏡頭的提示詞裡，而且玩家可以用 /mylook 決定內容：不讓它變成一大段。
+# 提示詞要的是 25 個單字以內；模型數不準，多幾個字不值得重寫一次
 LOOK_WORDS = 40
 
 # 影片是玩家的視角，最多只看得到自己的手：只定下那裡看得到的東西
-OUTFIT_PROMPT = """影片是從玩家的眼睛看出去的，玩家最多只看得到自己伸進畫面的手和前臂。替玩家寫下這一部分固定的樣子，之後每段影片都照這份畫，所以要具體到任何人畫出來都一樣。
+PLAYER_LOOK_PROMPT = """影片是從玩家的眼睛看出去的，玩家最多只看得到自己伸進畫面的手和前臂。替玩家寫下這一部分固定的樣子，之後每段影片都照這份畫，所以要具體到任何人畫出來都一樣。
 - look 是一個英文名詞片語，25 個單字以內，依序寫：膚色與手的樣子、袖子（哪種衣服、顏色、長度；短袖或無袖就寫露出的前臂）、手上或手腕上固定的配件（沒有就不寫）。
   例如 slender light-skinned hands, the cuffs of a charcoal gray hoodie, a black digital watch on the left wrist。
 - 「玩家想要的樣子」有寫時照它寫，只補上它沒提到的；沒寫時依玩家的身分與世界觀，選平常穿的衣服。
@@ -134,6 +135,11 @@ Suitable for all ages. No text, no speech bubbles."""
 PORTRAIT = """2D Japanese anime character design illustration, clean cel shading. One person only: {look}.
 Standing and facing the viewer, shown from the knees up, calm neutral expression, both hands empty at the sides. Plain light gray background, even light.
 Suitable for all ages. No text."""
+
+
+def portrait(look: str) -> str:
+    """照一句外觀畫立繪的提示詞。"""
+    return PORTRAIT.format(look=look)
 
 
 READING_SCHEMA = {
@@ -311,10 +317,17 @@ SILENCE = "Nobody speaks and every mouth stays closed. Sound: quiet ambience of 
 
 @dataclass(frozen=True)
 class Scene:
-    """繪圖用的提示詞。people 是畫面裡的角色名，順序就是提示詞裡的 reference image 編號。"""
+    """繪圖用的提示詞，以及它提到哪些參考圖：people 是畫面裡的角色名，他們的立繪依序是 reference image 1、2…；
+    stage 表示後面還接一張場景圖。"""
 
     prompt: str
     people: tuple[str, ...]
+    stage: bool = False
+
+    @classmethod
+    def load(cls, saved: dict, stage: bool) -> "Scene":
+        """從 asdict 存成的 JSON 還原。附不附場景圖看它是分鏡裡的哪一張，由 stage 給，不看存的值。"""
+        return cls(saved["prompt"], tuple(saved["people"]), stage)
 
 
 @dataclass(frozen=True)
@@ -337,8 +350,8 @@ class Shot:
     @classmethod
     def load(cls, saved: dict) -> "Shot":
         """從 asdict 存成的 JSON 還原。"""
-        frame = saved["frame"]
-        return cls(Scene(frame["prompt"], tuple(frame["people"])), saved["motion"], saved["moves"])
+        # 每段的開頭圖都附場景圖
+        return cls(Scene.load(saved["frame"], True), saved["motion"], saved["moves"])
 
 
 @dataclass(frozen=True)
@@ -362,16 +375,32 @@ class Stage:
     picture: str = ""
     portraits: dict[str, str] = field(default_factory=dict)
 
+    def dump(self) -> dict:
+        """存成 JSON 的樣子；load 與 restore 讀回來。"""
+        return asdict(self)
+
     @classmethod
     def load(cls, saved: dict) -> "Stage":
-        """從 asdict 存成的 JSON 還原。"""
+        """從 dump 存成的 JSON 還原。"""
         return cls(saved["place"], tuple(Spot(**s) for s in saved["spots"]), saved["picture"], saved["portraits"])
+
+    @classmethod
+    def restore(cls, saved: object) -> "Stage | None":
+        """存下的場景；沒有存，或是另一版的格式時是 None，影片就從新的場景開始。"""
+        if not saved:
+            return None
+        try:
+            return cls.load(saved)
+        except (KeyError, TypeError):
+            log.warning("saved stage has another format", exc_info=True)
+            return None
 
 
 @dataclass(frozen=True)
 class Storyboard:
     """整支影片的稿。start、end 是影片開始與結束時的場景，opening 是畫 start 的定場圖用的；
-    last 是劇情還在同一個地方時，上次影片的場景。
+    last 是劇情還在同一個地方時，上次影片的場景；player 是寫的時候玩家固定的樣子，
+    空字串表示那時還沒有。
 
     每段的開頭圖要多附一張定場圖，有人走動之後改附走動那段的最後一格。
     """
@@ -381,18 +410,32 @@ class Storyboard:
     last: Stage | None
     opening: Scene
     shots: tuple[Shot, ...]
+    player: str
 
     @classmethod
     def load(cls, saved: dict) -> "Storyboard":
         """從 asdict 存成的 JSON 還原。"""
-        opening = saved["opening"]
         return cls(
             Stage.load(saved["start"]),
             Stage.load(saved["end"]),
             saved["last"] and Stage.load(saved["last"]),
-            Scene(opening["prompt"], tuple(opening["people"])),
+            # 定場圖要不要附之前的圖，畫的時候才知道：見 establishing
+            Scene.load(saved["opening"], False),
             tuple(Shot.load(s) for s in saved["shots"]),
+            # 玩家還沒有固定樣子的那一版寫的稿沒有這一項
+            saved.get("player", ""),
         )
+
+    def looks(self) -> Traits:
+        """提示詞裡照抄了誰的外觀：設定裡的改了，這份稿就不能用。沒有入鏡的人不在裡面。"""
+        return {s.name: {"look": s.look} for s in self.start.spots if s.name} | {PLAYER: {"look": self.player}}
+
+    def establishing(self, earlier: bool) -> Scene:
+        """定場圖。earlier 表示附上同一個地方之前的圖：房間照它畫，人重畫。"""
+        if not earlier:
+            return self.opening
+        again = SAME_ROOM.format(number=len(self.opening.people) + 1)
+        return Scene(self.opening.prompt + again, self.opening.people, True)
 
 
 @dataclass(frozen=True)
@@ -406,10 +449,10 @@ class Speech:
 
 @dataclass(frozen=True)
 class _Person:
-    name: str | None
-    position: str
+    """畫面裡的一個人：在哪裡、長什麼樣（spot），以及這一刻的表情與手勢。"""
+
+    spot: Spot
     state: str
-    look: str = ""
 
 
 class Screenwriter:
@@ -464,8 +507,8 @@ class Screenwriter:
             return look
 
         failed = "你在影片裡的樣子沒有寫成功"
-        prompt = OUTFIT_PROMPT.format(card=card.render(), wish=wish or "（無）")
-        return self._write(LOOK_SYSTEM, prompt, OUTFIT_SCHEMA, check, refused="這個樣子我沒辦法寫", failed=failed)
+        prompt = PLAYER_LOOK_PROMPT.format(card=card.render(), wish=wish or "（無）")
+        return self._write(LOOK_SYSTEM, prompt, PLAYER_LOOK_SCHEMA, check, refused="這個樣子我沒辦法寫", failed=failed)
 
     def scene(self, card: Card, recent: Sequence[Message]) -> Scene:
         """把最後一則回覆寫成插畫的描述。"""
@@ -476,7 +519,7 @@ class Screenwriter:
             people = _people(made, looks)
             if not view["place"]:
                 raise ValueError("分鏡少了畫面描述")
-            return Scene(ILLUSTRATION.format(people="\n".join(_staged(people)) or "Nobody is in the picture.", **view), tuple(p.name for p in people if p.name))
+            return Scene(ILLUSTRATION.format(people="\n".join(_staged(people)) or "Nobody is in the picture.", **view), _names(people))
 
         prompt = IMAGE_PROMPT.format(**_context(card, recent), cast=_cast_list(looks))
         return self._write(IMAGE_SYSTEM, prompt, IMAGE_SCHEMA, check, refused="這段畫面我沒辦法畫", failed="畫面描述沒有寫成功")
@@ -520,19 +563,18 @@ class Screenwriter:
             shots, now = [], spots
             for draft, speech in zip(drafts, speeches, strict=True):
                 after = _moved(draft, kept, now)
-                shots.append(_shot(draft, place, speech, kept, now, after, card.user_look))
+                shots.append(_shot(draft, place, speech, kept, now, after, card.look(PLAYER)))
                 now = after
             same = last if last and made.get("same_place") is True else None
-            resting = [_Person(s.name, s.position, RESTING, s.look) for s in spots]
-            opening = _frame(resting, place, HANDS_FREE, "")
-            return Storyboard(Stage(place, spots), Stage(place, now), same, opening, tuple(shots))
+            opening = _frame([_Person(s, RESTING) for s in spots], place, HANDS_FREE)
+            return Storyboard(Stage(place, spots), Stage(place, now), same, opening, tuple(shots), card.look(PLAYER))
 
         said = [f"{s.speaker}：「{' '.join(s.lines)}」" if s else "（沒有人說話）" for s in speeches]
         prompt = FILM_PROMPT.format(
             **_context(card, recent, FILM_BEFORE),
             last=_stage_notes(last, list(looks)) if last else "（無）",
             cast=_cast_list(looks),
-            player=card.user_look or "（還沒決定）",
+            player=card.look(PLAYER) or "（還沒決定）",
             count=len(said),
             shots=_numbered(said),
         )
@@ -559,36 +601,56 @@ def _fields(made: dict, keys: Sequence[str]) -> dict[str, str]:
     return view
 
 
-def _people(made: dict, looks: Mapping[str, str]) -> list[_Person]:
+def _listed(made: dict, looks: Mapping[str, str]) -> list[tuple[int, str | None, dict]]:
+    """模型寫的 people：每個人是（第幾筆，從 0 算起；角色名，不在名單上的是 None；模型寫的那一筆）。
+
+    模型有時把玩家也寫進來，編號填負的，那幾筆不算。同一個角色不能出現兩次。
+    """
     names = [None, *looks]
     try:
-        people = [
-            _Person(name, p["position"].strip().rstrip("."), p["state"].strip(), looks[name] if name else "")
-            for p in made["people"]
-            if p["character"] >= 0
-            for name in (names[p["character"]],)
-        ]
-    except (KeyError, IndexError, TypeError, AttributeError) as e:
+        listed = [(i, names[p["character"]], p) for i, p in enumerate(made["people"]) if p["character"] >= 0]
+    except (KeyError, IndexError, TypeError) as e:
         raise ValueError(f"分鏡的人物不對：{e!r}") from None
-    known = [p.name for p in people if p.name]
+    known = [name for _, name, _ in listed if name]
     if len(known) != len(set(known)):
         raise ValueError(f"同一個角色在畫面裡出現兩次：{known}")
-    if not all(p.position and p.state for p in people):
+    return listed
+
+
+def _written(person: dict, field: str) -> str:
+    try:
+        return person[field].strip()
+    except (KeyError, TypeError, AttributeError) as e:
+        raise ValueError(f"分鏡的人物不對：{e!r}") from None
+
+
+def _people(made: dict, looks: Mapping[str, str]) -> list[_Person]:
+    people = [
+        _Person(Spot(name, looks[name] if name else "", _written(p, "position").rstrip(".")), _written(p, "state"))
+        for _, name, p in _listed(made, looks)
+    ]
+    if not all(p.spot.position and p.state for p in people):
         raise ValueError("分鏡沒有寫人物的位置或姿勢")
-    _check_english([text for p in people for text in (p.position, p.state)])
+    _check_english([text for p in people for text in (p.spot.position, p.state)])
     return people
+
+
+def _names(people: Sequence[_Person]) -> tuple[str, ...]:
+    """有立繪的人，依畫面裡的順序。"""
+    return tuple(p.spot.name for p in people if p.spot.name)
 
 
 def _staged(people: Sequence[_Person]) -> Iterator[str]:
     """每個人一行：位置、照哪張立繪、外觀、這一刻的樣子。"""
     image = 0
     for p in people:
-        who = f"{p.look}. " if p.look else ""
-        if p.name:
+        spot = p.spot
+        who = f"{spot.look}. " if spot.look else ""
+        if spot.name:
             image += 1
-            look = f", {p.look}" if p.look else ""
+            look = f", {spot.look}" if spot.look else ""
             who = f"the person in reference image {image}{look}. Keep the face, hair and clothes exactly as in that image. "
-        yield f"{_capital(p.position)}: {who}{p.state}"
+        yield f"{_capital(spot.position)}: {who}{p.state}"
 
 
 def _check_english(texts: Sequence[str]) -> None:
@@ -618,21 +680,12 @@ def _stage_notes(stage: Stage, names: list[str]) -> str:
 
 def _spots(made: dict, looks: Mapping[str, str]) -> tuple[list[int], tuple[Spot, ...]]:
     """回傳（每個人是 people 的第幾筆，從 0 算起；每個人的位置）。"""
-    names = [None, *looks]
-    try:
-        # 模型有時把玩家也寫進來，編號填負的
-        kept = [i for i, p in enumerate(made["people"]) if p["character"] >= 0]
-        people = [made["people"][i] for i in kept]
-        spots = tuple(
-            Spot(name, looks[name] if name else p["look"].strip().rstrip("."), p["position"].strip().rstrip("."))
-            for p in people
-            for name in (names[p["character"]],)
-        )
-    except (KeyError, IndexError, TypeError, AttributeError) as e:
-        raise ValueError(f"分鏡的人物不對：{e!r}") from None
-    known = [s.name for s in spots if s.name]
-    if len(known) != len(set(known)):
-        raise ValueError(f"同一個角色在畫面裡出現兩次：{known}")
+    listed = _listed(made, looks)
+    kept = [i for i, _, _ in listed]
+    spots = tuple(
+        Spot(name, looks[name] if name else _written(p, "look").rstrip("."), _written(p, "position").rstrip("."))
+        for _, name, p in listed
+    )
     _check_positions(spots)
     if not all(s.name or s.look for s in spots):
         raise ValueError("分鏡沒有寫不在名單上的人的外貌")
@@ -663,11 +716,6 @@ def _moved(draft: dict, kept: list[int], spots: tuple[Spot, ...]) -> tuple[Spot,
     return after
 
 
-def _named(spots: Sequence[Spot | _Person]) -> int:
-    """有立繪的人數；定場圖接在立繪後面。"""
-    return sum(1 for s in spots if s.name)
-
-
 def _people_count(number: int) -> str:
     return "1 person" if number == 1 else f"{number} people"
 
@@ -676,10 +724,12 @@ def _capital(text: str) -> str:
     return text[:1].upper() + text[1:]
 
 
-def _frame(people: Sequence[_Person], place: str, player: str, reference: str) -> Scene:
-    staging = "\n".join(_staged(people))
+def _frame(people: Sequence[_Person], place: str, player: str, stage: str = "") -> Scene:
+    """stage 是提到場景圖的那一句（有 {number}），圖接在立繪後面；空字串表示不附場景圖。"""
+    names, staging = _names(people), "\n".join(_staged(people))
+    reference = stage.format(number=len(names) + 1) if stage else ""
     prompt = FRAME.format(reference=reference, player=player, count=_people_count(len(people)), people=staging, place=place)
-    return Scene(prompt, tuple(p.name for p in people if p.name))
+    return Scene(prompt, names, bool(stage))
 
 
 def _player(seen: str, look: str) -> str:
@@ -706,16 +756,16 @@ def _shot(
         raise ValueError("分鏡少了畫面描述")
     _check_english(states)
     view["player"] = _player(view["player"], player_look)
-    people = [_Person(s.name, s.position, state, s.look) for s, state in zip(now, states, strict=True)]
+    people = [_Person(s, state) for s, state in zip(now, states, strict=True)]
     moving = [f"The person {a.position} moves during this shot and ends up {b.position}." for a, b in zip(now, after, strict=True) if a != b]
     staying = " ".join([*moving, STAYING.format(who="Everyone else" if moving else "Everyone")])
     said = SILENCE
     if speech:
-        speaker = next((p for p in people if p.name == speech.speaker), None)
+        speaker = next((s for s in now if s.name == speech.speaker), None)
         if not speaker:
             raise ValueError("說話的人不在畫面裡")
         look = f" ({speaker.look})" if speaker.look else ""
         lines = ", then ".join(f"{p.tone or 'naturally'}: 「{p.text}」" for p in speech.performances)
         said = SPEECH.format(speaker=f"The person {speaker.position}{look}", lines=lines)
     motion = MOTION.format(count=_people_count(len(people)), staying=staying, speech=said, **view)
-    return Shot(_frame(people, place, view["player"], SAME_STAGE.format(number=_named(now) + 1)), motion, bool(moving))
+    return Shot(_frame(people, place, view["player"], SAME_STAGE), motion, bool(moving))

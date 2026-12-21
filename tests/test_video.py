@@ -39,6 +39,7 @@ from line_bot import avatars, dub, media, openrouter
 from line_bot import bot as bot_module
 from line_bot.app import build_studio
 from line_bot.bot import NO_STORY, TAIWAN, Kind
+from line_bot.card import PLAYER
 from line_bot.config import Settings
 from line_bot.llm import Message, Refused
 from line_bot.media import VOICES, Media, MediaError, MediaKind, Studio
@@ -176,7 +177,7 @@ TALK = [Message("assistant", "[旁白] 夜深了。\n[凜] 「哼。」\n[旁白
 TALK_SCRIPT = script(("ふん。", 3), ("好きにして。", 3), ("おはよう。", 1))
 PAIR_SHOT = SHOT | {"states": ["arms crossed", "hands on the table"]}
 TALK_BOARD = BOARD | {
-    "people": [spot(1, "on the left"), spot(2, "on the right")],
+    "people": [spot(1, "on the left."), spot(2, "on the right")],
     "shots": [PAIR_SHOT, {**PAIR_SHOT, "action": "He smiles.", "states": ["arms crossed", "chin on one hand"]}],
 }
 
@@ -1022,11 +1023,12 @@ def test_shots_that_open_the_same_way_share_one_picture(fast):
 def test_two_commands_draw_one_portrait():
     card = PRINCESS.with_fields("公主", look="a tall woman")
     service, kept = Different(), Kept(card)
-    made = studio(service, Crew())
+    made = studio(service, Director(SCENE))
     with ThreadPoolExecutor(2) as pool:
-        for job in [pool.submit(made._portraits, card, ["公主"], kept) for _ in range(2)]:
+        for job in [pool.submit(made.picture, card, RECENT, kept) for _ in range(2)]:
             job.result()
-    assert service.steps() == ["images"]
+    # 一張立繪，兩張圖
+    assert service.steps() == ["images"] * 3
 
 
 def test_film_that_did_not_arrive_is_sent_again_for_free(filming):
@@ -1113,7 +1115,7 @@ def test_video_settings_that_cannot_work_stop_the_start(models, change):
 
 
 
-BARE = OWNED.with_user_look("")
+BARE = OWNED.with_fields(PLAYER, look="")
 ROLLED = "tanned hands, rolled-up white shirt sleeves"
 
 
@@ -1122,9 +1124,9 @@ def worn(look):
 
 
 def test_player_gets_a_look_the_first_time_and_keeps_it():
-    kept, service, director = Kept(BARE), Service(), Director({"look": f" {ROLLED}. "}, SCRIPT, BOARD)
+    kept, service, director = Kept(BARE), Service(), Director(SCRIPT, {"look": f" {ROLLED}. "}, BOARD)
     studio(service, director).film(BARE, RECENT, kept)
-    assert kept.card.user_look == ROLLED and "<玩家想要的樣子>\n（無）" in director.prompts[0]
+    assert kept.card.user_look == ROLLED and "<玩家想要的樣子>\n（無）" in director.prompts[1]
     staging, frame = (prompt for prompt, _ in images(service))
     assert worn(ROLLED) in frame and worn(ROLLED) in service.body("videos")["prompt"] and ROLLED not in staging
     assert f"<玩家的樣子>\n{ROLLED}\n" in director.prompts[2]
@@ -1147,6 +1149,16 @@ def test_look_is_left_out_where_the_player_is_not_seen(written):
     assert len(prompts) == 5 and {("bowl" in p, worn(SLEEVES) in p) for p in prompts} == {(True, True), (False, False)}
 
 
+def test_command_typed_before_the_look_was_written_does_not_pay_again():
+    """同一段回覆連打兩次 /video：第二個指令手上是還沒有玩家樣子的設定，輪到它時第一支已經拍好。"""
+    card = BARE.with_fields("公主", voice=VOICES[1].id)
+    kept = Kept(card)
+    first = studio(Service(), Director(SCRIPT, {"look": ROLLED}, BOARD)).film(card, RECENT, kept)
+    service, director = Service(), Director()
+    assert studio(service, director).film(card, RECENT, kept).data == first.data
+    assert service.steps() == [] and director.prompts == []
+
+
 @pytest.mark.parametrize(
     "answer",
     [RuntimeError("down"), {"look": "公主的袖子"}, {"look": " . "}, {}, {"look": "gray sleeves and " * 14}],
@@ -1155,8 +1167,8 @@ def test_look_is_left_out_where_the_player_is_not_seen(written):
 def test_film_is_never_paid_for_when_the_look_cannot_be_written(answer):
     kept, service = Kept(BARE), Service()
     with pytest.raises(MediaError, match="影片沒有做出來：你在影片裡的樣子沒有寫成功"):
-        studio(service, Director(answer)).film(BARE, RECENT, kept)
-    assert (service.steps(), kept.claimed, kept.card.user_look) == ([], 0, "")
+        studio(service, Director(SCRIPT, answer)).film(BARE, RECENT, kept)
+    assert (set(service.steps()), kept.claimed, kept.card.user_look) == ({"audio/speech"}, 0, "")
 
 
 @pytest.fixture
@@ -1224,6 +1236,55 @@ def test_look_written_for_the_first_film_stays_with_the_story(tmp_path):
     assert sum("<玩家想要的樣子>" in prompt for prompt in crew.prompts) == 1
 
 
+def half_made():
+    """拍到一半的影片：回傳（委託人, 存下的分鏡在哪裡, 分鏡）。"""
+    kept = Kept(PAIR)
+    with pytest.raises(MediaError, match="1/2 段"):
+        studio(Flaky(broken=2), Director(TALK_SCRIPT, TALK_BOARD)).film(PAIR, TALK, kept)
+    [folder] = (PORTRAITS / "films").iterdir()
+    [path] = [p for p in folder.iterdir() if p.read_bytes().startswith(b'{"start"')]
+    return kept, path, json.loads(path.read_bytes())
+
+
+@pytest.fixture
+def before():
+    """玩家還沒有固定樣子的那一版拍到一半的影片：分鏡沒有記玩家的樣子，也沒有記每張圖附不附場景圖。"""
+    kept, path, board = half_made()
+    assert board.pop("player") == SLEEVES
+    for scene in (board["opening"], *(shot["frame"] for shot in board["shots"])):
+        del scene["stage"]
+    path.write_text(json.dumps(board))
+    kept.card = kept.card.with_fields(PLAYER, look="")
+    return kept
+
+
+def test_half_made_film_from_before_players_had_a_look_is_not_bought_again(before):
+    """照存下的分鏡補拍剩下的：不重寫、不重畫，也不用先替玩家寫樣子。"""
+    service, director = Service(), Director()
+    made = studio(service, director).film(before.card, TALK, before)
+    assert service.steps() == ["videos", "videos/j1", "videos/j1/content"] and director.prompts == []
+    assert made.data.count(b"FILM") == 2 and before.card.user_look == ""
+
+
+def test_half_made_film_from_before_is_filmed_again_once_the_player_chooses_a_look(before):
+    """/mylook 說下一次 /video 開始使用：存下的分鏡沒有那個樣子，重寫重拍。"""
+    before.card = before.card.with_fields(PLAYER, look=GLOVES)
+    service, director = Service(), Director(TALK_BOARD)
+    studio(service, director).film(before.card, TALK, before)
+    assert len(director.prompts) == 1 and f"<玩家的樣子>\n{GLOVES}\n" in director.prompts[0]
+    assert service.steps().count("videos") == 2 and worn(GLOVES) in service.body("videos")["prompt"]
+
+
+def test_film_finished_from_an_old_storyboard_is_handed_over_until_the_player_chooses_a_look(before):
+    made = studio(Service(), Director()).film(before.card, TALK, before)
+    service = Service()
+    assert studio(service, Director()).film(before.card, TALK, before).data == made.data and service.steps() == []
+    before.card = before.card.with_fields(PLAYER, look=GLOVES)
+    service = Service()
+    studio(service, Director(TALK_BOARD)).film(before.card, TALK, before)
+    assert service.steps().count("videos") == 2
+
+
 def test_film_finished_before_players_had_a_look_is_still_handed_over():
     """上一版拍好、還沒送到的影片沒有記玩家的樣子：不重拍。"""
     film(studio())
@@ -1233,5 +1294,5 @@ def test_film_finished_before_players_had_a_look_is_still_handed_over():
     assert made and old != used
     takes.put("used", json.dumps(old).encode())
     takes.put(["film", old], made)
-    service, card = Service(), OWNED.with_traits({"公主": {"voice": VOICES[1].id}}).with_user_look(GLOVES)
+    service, card = Service(), OWNED.with_traits({"公主": {"voice": VOICES[1].id}}).with_fields(PLAYER, look=GLOVES)
     assert studio(service, Director()).film(card, RECENT, Kept(card)).data == made and service.steps() == []

@@ -5,7 +5,7 @@ import threading
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from functools import partial
@@ -23,7 +23,7 @@ from .avatars import (
     keep_avatar,
     keep_portrait,
 )
-from .card import Card, Traits
+from .card import PLAYER, Card, Traits
 from .chronicle import Chronicler
 from .content import Library
 from .llm import Message, Provider, Refused
@@ -251,13 +251,16 @@ class _Command:
         self._day = ""
 
     def keep(self, traits: Traits) -> Card:
-        # 製作期間設定可能被 /addnpc、/avatar、/voice 改過：補在最新的設定上。故事已經刪掉時只用在這一次
-        stories = self._bot.stories
-        with self._bot._locks[self._story.chat_id]:
-            latest = stories.get(self._story.id)
-            self._card = (latest.card if latest else self._card).with_traits(traits)
-            if latest:
-                stories.update_card(self._story.id, self._card)
+        kept: list[Card] = []
+
+        def fill(s: Story) -> Card:
+            # 製作期間設定可能被 /addnpc、/avatar、/voice 改過：補在最新的設定上
+            kept.append(s.card.with_traits(traits))
+            return kept[0]
+
+        self._bot._change_card(self._story.chat_id, fill, story_id=self._story.id)
+        # 故事已經刪掉時只用在這一次
+        self._card = kept[0] if kept else self._card.with_traits(traits)
         return self._card
 
     def check(self) -> None:
@@ -269,16 +272,10 @@ class _Command:
         return self._bot.stories.before(self._story.id, self._reply_id + 1, 1) != [self._reply]
 
     def stage(self) -> Stage | None:
-        if not (saved := self._bot.stories.stage_before(self._story.id, self._reply_id)):
-            return None
-        try:
-            return Stage.load(saved)
-        except (KeyError, TypeError):
-            log.warning("saved stage has another format", exc_info=True)
-            return None
+        return Stage.restore(self._bot.stories.stage_before(self._story.id, self._reply_id))
 
     def keep_stage(self, stage: Stage) -> None:
-        self._bot.stories.set_stage(self._reply_id, self._reply.text, asdict(stage))
+        self._bot.stories.set_stage(self._reply_id, self._reply.text, stage.dump())
 
     def claim(self) -> None:
         self._day, limit = datetime.now(TAIWAN).date().isoformat(), self._bot.video_daily_limit
@@ -523,12 +520,11 @@ class Bot:
 
     def set_avatar(self, chat_id: str, name: str, image: bytes) -> str:
         """替目前故事的角色換頭像（只影響這個故事）。"""
-        return self._set_image(chat_id, name, image, "頭像", self.avatar_dir, lambda f: {"avatar": f}, keep_avatar)
+        return self._set_image(chat_id, name, image, "頭像", self.avatar_dir, lambda card, f: card.with_fields(name, avatar=f), keep_avatar)
 
     def set_portrait(self, chat_id: str, name: str, image: bytes) -> str:
-        """替目前故事的角色換立繪（只影響這個故事）。原本的外觀描述可能和新的圖不同，一併清掉，改以圖為準。"""
-        fields = lambda f: {"portrait": f, "look": ""}  # noqa: E731
-        return self._set_image(chat_id, name, image, "立繪", self.portrait_dir, fields, keep_portrait)
+        """替目前故事的角色換立繪（只影響這個故事）。"""
+        return self._set_image(chat_id, name, image, "立繪", self.portrait_dir, lambda card, f: card.with_portrait(name, f), keep_portrait)
 
     def _set_image(
         self,
@@ -537,7 +533,7 @@ class Bot:
         image: bytes,
         label: str,
         folder: Path | None,
-        fields: Callable[[str], dict[str, str]],
+        put: Callable[[Card, str], Card],
         store: Callable[[bytes, Path], str],
     ) -> str:
         if not folder:
@@ -552,7 +548,7 @@ class Bot:
                 return f"圖片太小或太細長，短邊至少要 {PORTRAIT_MIN} 像素"
             except Exception:
                 return "無法讀取這張圖片，請改用 PNG、JPG 或 WebP"
-            return s.card.with_fields(name, **fields(filename))
+            return put(s.card, filename)
 
         return self._change_card(chat_id, change, name) or f"已更新「{name}」的{label}"
 
@@ -575,7 +571,7 @@ class Bot:
             s = self.stories.active(chat_id)
             if not s:
                 return NO_STORY
-            now = s.card.user_look or "還沒決定，第一次 /video 時會依你的身分寫好"
+            now = s.card.look(PLAYER) or "還沒決定，第一次 /video 時會依你的身分寫好"
             return f"影片裡你的手與袖子：{now}\n想換就在 /mylook 後面描述，例如：\n/mylook 深藍色風衣的袖子，黑色皮手套"
         studio = self.studio
         if not studio:
@@ -584,10 +580,10 @@ class Bot:
 
         def change(s: Story) -> Card | str:
             try:
-                looks.append(studio.outfit(s.card, wish))
+                looks.append(studio.player_look(s.card, wish))
             except MediaError as e:
                 return str(e)
-            return s.card.with_user_look(looks[0])
+            return s.card.with_fields(PLAYER, look=looks[0])
 
         return self._change_card(chat_id, change) or f"已更新影片裡你的手與袖子，下一次 /video 開始使用：\n{looks[0]}"
 
@@ -612,13 +608,16 @@ class Bot:
 
         return self._change_card(chat_id, change) or f"新角色加入：{npc['name']}\n{npc.get('appearance', '')}\n\n他會在合適的時機登場。"
 
-    def _change_card(self, chat_id: str, change: Callable[[Story], Card | str], name: str | None = None) -> str | None:
-        """在這個故事的鎖裡改進行中故事的設定。change 回傳新的設定，或給玩家看的原因（不改）。
+    def _change_card(
+        self, chat_id: str, change: Callable[[Story], Card | str], name: str | None = None, *, story_id: int | None = None
+    ) -> str | None:
+        """改故事設定的唯一一步，在這個聊天室的鎖裡。change 回傳新的設定，或給玩家看的原因（不改）。
 
+        改的是進行中的故事；給了 story_id 就改那一個，它可能已經不是進行中的。
         name 是要改的角色，故事裡沒有就不呼叫 change。回傳給玩家看的原因；改好了是 None。
         """
         with self._locks[chat_id]:
-            s = self.stories.active(chat_id)
+            s = self.stories.get(story_id) if story_id is not None else self.stories.active(chat_id)
             if not s:
                 return NO_STORY
             if name is not None and name not in s.card.names():

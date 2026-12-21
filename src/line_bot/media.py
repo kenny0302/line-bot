@@ -8,7 +8,7 @@ import re
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
@@ -21,15 +21,14 @@ from typing import Protocol
 import httpx
 
 from . import story as st
+from .appearance import Appearances
 from .avatars import portrait_jpg
-from .card import PLAYER, Card, Traits
+from .card import Card, Traits
 from .dub import GAP, dub, join, last_frame, speech_seconds, split_text
 from .llm import Message, Provider
 from .openrouter import LONGEST_CLIP, OpenRouter, OrderLost, Picture, ServiceError
 from .screenplay import (
     BEFORE,
-    PORTRAIT,
-    SAME_ROOM,
     NotWritten,
     Performance,
     Scene,
@@ -210,6 +209,11 @@ def _reference(portrait: Path) -> str:
     return Picture(portrait.read_bytes(), "image/jpeg").url
 
 
+def _references(scene: Scene, portraits: Mapping[str, str], stage: str = "") -> list[str]:
+    """scene 要附的參考圖，順序就是它的提示詞裡的編號。portraits 是每個人的立繪，stage 是場景圖（都是 data URL）。"""
+    return [*(portraits[name] for name in scene.people), *([stage] if scene.stage else [])]
+
+
 @dataclass(frozen=True)
 class _Take:
     """錄好的一句對白。"""
@@ -241,18 +245,19 @@ def _duration(takes: Sequence[_Take]) -> int:
 
 @dataclass
 class _Attempt:
-    """一次 film：做到哪裡、角色目前的設定、這次有沒有花錢拍影片。
+    """一次 film：做到哪裡（done）、角色目前的設定（card），以及這支影片用了誰的什麼、有沒有花錢。
 
-    used 是影片實際用到的聲音、外觀、立繪：角色名 → 欄位 → 值；PLAYER 是玩家的樣子。
+    成品只在它用到的聲音、外觀、立繪都還和設定一樣時才算數；沒有花錢的那一次要把佔用的額度還回去。
     """
 
     done: Takes
     commission: Commission
     card: Card
-    claimed: bool = False
-    paid: bool = False
-    used: dict[str, dict[str, str]] = field(default_factory=lambda: defaultdict(dict))
-    _claiming: threading.Lock = field(default_factory=threading.Lock)
+    _claimed: bool = field(default=False, init=False)
+    _paid: bool = field(default=False, init=False)
+    # 影片實際用到的：角色名 → 欄位 → 值；PLAYER 是玩家的樣子
+    _used: Traits = field(default_factory=lambda: defaultdict(dict), init=False)
+    _claiming: threading.Lock = field(default_factory=threading.Lock, init=False)
 
     def keep(self, traits: Traits) -> Card:
         self.card = self.commission.keep(traits)
@@ -265,37 +270,55 @@ class _Attempt:
 
     def claim(self) -> None:
         with self._claiming:
-            if not self.claimed:
+            if not self._claimed:
                 self.commission.claim()
-                self.claimed = True
+                self._claimed = True
+
+    def order(self, place: Callable[[], bytes]) -> bytes:
+        """送出一張影片訂單，唯一花錢拍影片的地方；有可能被收費就算花了。"""
+        self.check()
+        try:
+            placed = place()
+        except ServiceError as e:
+            if e.billed:
+                self._paid = True
+            raise
+        self._paid = True
+        return placed
+
+    def refund(self) -> None:
+        """這次沒有花錢拍影片：把佔用的額度還回去。"""
+        if self._claimed and not self._paid:
+            self.commission.release()
+
+    def uses(self, traits: Traits) -> None:
+        """記下影片用了誰的聲音、外觀或立繪。"""
+        for name, fields in traits.items():
+            self._used[name].update(fields)
 
     def finish(self, film: bytes, stage: Stage) -> bytes:
-        self.done.put("stage", json.dumps(asdict(stage)).encode())
-        self.done.put(["film", self.used], film)
-        self.done.put("used", json.dumps(self.used).encode())
+        self.done.put("stage", json.dumps(stage.dump()).encode())
+        self.done.put(["film", self._used], film)
+        self.done.put("used", json.dumps(self._used).encode())
         return film
 
     def finished(self) -> bytes | None:
         """已經拍好的成品；片中的角色後來換了聲音或樣子就不算。"""
         if not (saved := self.done.find("used")):
             return None
-        looks = self.card.looks() | {PLAYER: self.card.user_look}
-        now = {"voice": self.card.voices(), "look": looks, "portrait": self.card.portraits()}
-        self.used = json.loads(saved)
-        if all(now[trait].get(name) == value for name, traits in self.used.items() for trait, value in traits.items()):
-            return self.done.find(["film", self.used])
-        self.used = defaultdict(dict)
-        return None
+        used = json.loads(saved)
+        if not self.card.same(used):
+            return None
+        self._used = used
+        return self.done.find(["film", used])
 
     def keep_stage(self) -> None:
         """記住成品的場景。內容相同的對話共用一支影片，所以拿現成的影片時也要記。"""
-        try:
-            self.commission.keep_stage(Stage.load(json.loads(self.done.find("stage") or b"{}")))
-        except (KeyError, TypeError):
-            log.warning("finished film has no usable stage")
+        if stage := Stage.restore(json.loads(self.done.find("stage") or b"null")):
+            self.commission.keep_stage(stage)
 
     def deliver(self, film: bytes) -> None:
-        self.done.close(["film", self.used], film)
+        self.done.close(["film", self._used], film)
 
 
 class Studio:
@@ -324,32 +347,26 @@ class Studio:
             base_url, api_key, image_model=image_model, sound_model=sound_model, video_model=video_model, transport=transport
         )
         self._narrator_voice = narrator_voice or NARRATOR_VOICE
-        self._portrait_dir, self._stage_dir, self._film_dir = portrait_dir, stage_dir, film_dir
+        self._stage_dir, self._film_dir = stage_dir, film_dir
         # 同一段回覆同時只拍一支
         self._filming: defaultdict[tuple[str, ...], threading.Lock] = defaultdict(threading.Lock)
         # 同一張立繪或定場圖同時只畫一次
         self._drawing: defaultdict[Path, threading.Lock] = defaultdict(threading.Lock)
+        self._looks = Appearances(self._writer, portrait_dir, self._paint)
 
     def picture(self, card: Card, recent: Sequence[Message], commission: Commission) -> Media:
         if not self._service.image_model:
             raise MediaError("這個 bot 沒有開啟圖片功能（IMAGE_MODEL 沒有設定）")
         with _making(MediaKind.IMAGE):
-            card = self._design(card, commission)
+            card = self._looks.settle(card, commission)
             scene = self._writer.scene(card, recent)
-            portraits = self._portraits(card, scene.people, commission)
+            portraits = self._looks.portraits(card, scene.people, commission)
             commission.check()
-            picture = self._service.draw(scene.prompt, [_reference(portraits[name]) for name in scene.people])
+            faces = {name: _reference(path) for name, path in portraits.items()}
+            picture = self._service.draw(scene.prompt, _references(scene, faces))
             return Media(MediaKind.IMAGE, picture.data, f"scene.{picture.extension}")
 
-    def _design(self, card: Card, commission: Commission) -> Card:
-        """替還沒有外觀也沒有立繪的角色寫下固定的外觀。"""
-        names = [name for name, look in card.looks().items() if not look and not self._portrait(card, name)]
-        if not names:
-            return card
-        looks = self._writer.looks(card, names)
-        return commission.keep({name: {"look": look} for name, look in zip(names, looks, strict=True)})
-
-    def outfit(self, card: Card, wish: str) -> str:
+    def player_look(self, card: Card, wish: str) -> str:
         """照玩家想要的樣子，寫下影片裡固定的那一句英文。"""
         if not self._service.video_model:
             raise MediaError("這個 bot 沒有開啟影片功能（VIDEO_MODEL 沒有設定）")
@@ -357,28 +374,6 @@ class Studio:
             return self._writer.player_look(card, wish)
         except NotWritten as e:
             raise MediaError(str(e)) from None
-
-    def _portrait(self, card: Card, name: str) -> Path | None:
-        filename = card.portraits().get(name)
-        path = self._portrait_dir / filename if filename else None
-        return path if path and path.is_file() else None
-
-    def _portraits(self, card: Card, people: Sequence[str], commission: Commission) -> dict[str, Path]:
-        """每個人的立繪；還沒有立繪的先畫一張存起來。"""
-        portraits = {}
-        for name in people:
-            path = self._portrait(card, name)
-            if not path:
-                look = card.looks()[name]
-                # 立繪的檔案不見時用原本的檔名補回去
-                filename = card.portraits().get(name) or f"auto-{hashlib.sha256(look.encode()).hexdigest()[:16]}.jpg"
-                path = self._portrait_dir / filename
-                self._paint(path, commission, PORTRAIT.format(look=look), [], "3:4")
-                card = commission.keep({name: {"portrait": filename}})
-                # 同時有另一個指令先畫好時，以先存下的為準
-                path = self._portrait(card, name) or path
-            portraits[name] = path
-        return portraits
 
     def _paint(self, path: Path, commission: Commission, prompt: str, references: Sequence[str], aspect_ratio: str) -> None:
         """畫一張之後會一直拿來參考的圖，存成 path；已經有了就不畫。"""
@@ -426,7 +421,9 @@ class Studio:
             raise MediaError("這個 bot 沒有開啟影片功能（VIDEO_MODEL 沒有設定）")
         key = tuple(m.text for m in recent[-BEFORE - 1 :])
         with _making(MediaKind.VIDEO), self._filming[key]:
-            attempt = _Attempt(Takes(self._film_dir, key), commission, card)
+            # card 是下指令時的設定。同一段回覆的上一個指令可能剛拍完，也補過設定（例如玩家的樣子）：
+            # 輪到這裡才拿最新的，不然會把它付過錢的分鏡當成對不上而重拍
+            attempt = _Attempt(Takes(self._film_dir, key), commission, commission.keep({}))
             film = attempt.finished()
             if not film:
                 try:
@@ -435,25 +432,21 @@ class Studio:
                         attempt.claim()
                     film = self._produce(attempt, recent)
                 finally:
-                    if attempt.claimed and not attempt.paid:
-                        commission.release()
+                    attempt.refund()
             attempt.keep_stage()
             return Media(MediaKind.VIDEO, film, "scene.mp4", resend=True, delivered=partial(attempt.deliver, film))
 
     def _produce(self, attempt: _Attempt, recent: Sequence[Message]) -> bytes:
         # 外觀、配音與分鏡是免費的：都能用了才開始花錢
-        self._design(attempt.card, attempt)
-        if not attempt.card.user_look:
-            attempt.keep({PLAYER: {"look": self._writer.player_look(attempt.card)}})
+        self._looks.settle(attempt.card, attempt)
         groups = _group(self._rehearse(attempt, recent)) or [[]]
         seconds = sum(map(_duration, groups))
         if seconds > FILM_SECONDS:
             raise MediaError(f"這段的對白太多，拍起來約 {seconds} 秒，超過上限 {FILM_SECONDS} 秒")
         board = self._storyboard(attempt, recent, groups)
         log.info("filming %d shots, %d seconds", len(board.shots), seconds)
-        files = self._portraits(attempt.card, board.opening.people, attempt)
-        for name, path in files.items():
-            attempt.used[name]["portrait"] = path.name
+        files = self._looks.portraits(attempt.card, board.opening.people, attempt)
+        attempt.uses({name: {"portrait": path.name} for name, path in files.items()})
         portraits = {name: _reference(path) for name, path in files.items()}
         clips, stage = self._shoot(attempt, board.shots, groups, portraits, self._set_up(attempt, board, files))
         try:
@@ -482,7 +475,7 @@ class Studio:
         voices = self._cast(attempt.card, [(line.speaker, p.voice) for line, p in zip(said, performed, strict=True)], attempt)
         takes = []
         for line, p in zip(said, performed, strict=True):
-            attempt.used[line.speaker]["voice"] = voices[line.speaker]
+            attempt.uses({line.speaker: {"voice": voices[line.speaker]}})
             turn = self._turn(p, voices[line.speaker])
             audio = attempt.done.get(["speech", self._service.sound_model, turn], lambda turn=turn: self._record(attempt, turn))
             takes.append(_Take(line, p, audio, speech_seconds(audio)))
@@ -512,40 +505,40 @@ class Studio:
             Speech(g[0].line.speaker, tuple(t.line.text for t in g), tuple(t.performance for t in g)) if g else None
             for g in groups
         ]
-        card, looks = attempt.card, attempt.card.looks()
+
+        def write() -> Storyboard:
+            # 玩家的樣子在要寫分鏡時才決定：拍到一半的影片照存下的分鏡拍完，不用先寫
+            card = self._looks.settle(attempt.card, attempt, player=True)
+            return self._writer.storyboard(card, recent, speeches, attempt.commission.stage())
 
         def load(saved: dict) -> Storyboard:
             board = Storyboard.load(saved)
-            # 分鏡裡寫了每個人的外觀；沒有入鏡的人改了不用重拍
-            if any(looks.get(s.name) != s.look for s in board.start.spots if s.name):
-                raise ValueError("角色的外觀改了")
+            # 分鏡裡照抄了入鏡的人與玩家的外觀；沒有入鏡的人改了不用重拍
+            if not attempt.card.same(board.looks()):
+                raise ValueError("分鏡裡的人換了樣子")
             return board
 
-        board = attempt.done.value(
-            # 分鏡裡寫了玩家的樣子：改了就重寫
-            ["board", [s and asdict(s) for s in speeches], card.user_look],
-            lambda: self._writer.storyboard(card, recent, speeches, attempt.commission.stage()),
-            load,
-        )
-        for spot in board.start.spots:
-            if spot.name:
-                attempt.used[spot.name]["look"] = spot.look
-        attempt.used[PLAYER]["look"] = card.user_look
+        board = attempt.done.value(["board", [s and asdict(s) for s in speeches]], write, load)
+        attempt.uses(board.looks())
         return board
 
     def _set_up(self, attempt: _Attempt, board: Storyboard, portraits: dict[str, Path]) -> Path:
         """定場圖：全部的人都在自己的位置上，每段的開頭圖都照它改。場景和上次完全相同時用上次那張。"""
-        last, prompt = board.last, board.opening.prompt
-        references = [_reference(portraits[name]) for name in board.opening.people]
-        if last and (earlier := self._stage_dir / last.picture).is_file():
-            same_people = last.portraits == {name: path.name for name, path in portraits.items()}
-            if same_people and (last.place, last.spots) == (board.start.place, board.start.spots):
-                return earlier
-            references.append(_reference(earlier))
-            prompt += SAME_ROOM.format(number=len(references))
-        request = json.dumps([self._service.image_model, prompt, references])
+        last = board.last
+        earlier = self._stage_dir / last.picture if last else None
+        if not (earlier and earlier.is_file()):
+            earlier = None
+        elif last.portraits == {name: path.name for name, path in portraits.items()} and (last.place, last.spots) == (
+            board.start.place,
+            board.start.spots,
+        ):
+            return earlier
+        scene = board.establishing(bool(earlier))
+        faces = {name: _reference(path) for name, path in portraits.items()}
+        references = _references(scene, faces, _reference(earlier) if earlier else "")
+        request = json.dumps([self._service.image_model, scene.prompt, references])
         path = self._stage_dir / f"{hashlib.sha256(request.encode()).hexdigest()[:32]}.jpg"
-        self._paint(path, attempt, prompt, references, "16:9")
+        self._paint(path, attempt, scene.prompt, references, "16:9")
         return path
 
     def _after(self, attempt: _Attempt, clip: bytes) -> Path | None:
@@ -570,7 +563,7 @@ class Studio:
 
     def _frame(self, attempt: _Attempt, scene: Scene, portraits: dict[str, str], stage: str) -> str:
         """一段鏡頭的開頭圖（data URL），照定場圖 stage 改。"""
-        references = [*(portraits[name] for name in scene.people), stage]
+        references = _references(scene, portraits, stage)
 
         def draw() -> bytes:
             attempt.check()
@@ -622,7 +615,7 @@ class Studio:
 
         def shoot() -> bytes:
             # 等太久或下載失敗時訂單還留著，下次接著等，不再付一次錢
-            placed = attempt.done.get(order, lambda: self._order(attempt, motion, frame, seconds))
+            placed = attempt.done.get(order, lambda: attempt.order(lambda: self._service.order_video(motion, frame, seconds)))
             try:
                 return self._service.collect_video(placed)
             except OrderLost:
@@ -630,18 +623,6 @@ class Studio:
                 raise
 
         return attempt.done.get(["clip", *request], shoot)
-
-    def _order(self, attempt: _Attempt, motion: str, frame: str, seconds: int) -> bytes:
-        """唯一花錢拍影片的地方。"""
-        attempt.check()
-        try:
-            placed = self._service.order_video(motion, frame, seconds)
-        except ServiceError as e:
-            if e.billed:
-                attempt.paid = True
-            raise
-        attempt.paid = True
-        return placed
 
     @staticmethod
     def _voice_over(clip: bytes, takes: list[_Take]) -> bytes:

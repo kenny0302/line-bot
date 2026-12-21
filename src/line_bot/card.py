@@ -89,8 +89,16 @@ class Card:
         return replace(self, cast=(*self.cast, npc))
 
     def with_fields(self, name: str, **fields: str) -> Card:
-        """改掉一個角色的欄位。"""
+        """改掉一個角色的欄位；name 是 PLAYER 時改玩家的，玩家只有 look。"""
+        if name == PLAYER:
+            if fields.keys() != {"look"}:
+                raise TypeError(f"玩家只有 look：{sorted(fields)}")
+            return replace(self, user_look=fields["look"])
         return replace(self, cast=tuple({**npc, **fields} if npc["name"] == name else npc for npc in self.cast))
+
+    def with_portrait(self, name: str, filename: str) -> Card:
+        """換上另一張立繪。原本的外觀描述可能和新的圖不同，一併清掉，改以圖為準。"""
+        return self.with_fields(name, portrait=filename, look="")
 
     def voices(self) -> dict[str, str]:
         """角色名 → 朗讀用的聲音 ID；還沒選過的角色不在裡面。"""
@@ -99,6 +107,19 @@ class Card:
     def looks(self) -> dict[str, str]:
         """角色名 → 固定的英文外觀；空字串表示還沒寫，或以立繪為準。"""
         return {npc["name"]: npc.get("look", "") for npc in self.cast}
+
+    def look(self, name: str) -> str:
+        """一個人固定的英文外觀，name 是 PLAYER 時是玩家的；空字串表示還沒寫，或以立繪為準。"""
+        return self.user_look if name == PLAYER else self.looks()[name]
+
+    def same(self, traits: Traits) -> bool:
+        """traits 記下的聲音、外觀、立繪，是不是都還和現在一樣。"""
+        now = {npc["name"]: npc for npc in self.cast} | {PLAYER: {"look": self.user_look}}
+        return all(
+            name in now and (now[name].get(trait) or "") == value
+            for name, fields in traits.items()
+            for trait, value in fields.items()
+        )
 
     def portraits(self) -> dict[str, str]:
         """角色名 → 立繪檔名；還沒有立繪的角色不在裡面。"""
@@ -112,9 +133,6 @@ class Card:
 
         player = self.user_look or traits.get(PLAYER, {}).get("look", "")
         return replace(self, cast=tuple(fill(npc) for npc in self.cast), user_look=player)
-
-    def with_user_look(self, look: str) -> Card:
-        return replace(self, user_look=look)
 
     def opening_beats(self) -> list[Beat]:
         return parse_script(self.opening_scene, self.names())

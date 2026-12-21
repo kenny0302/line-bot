@@ -21,7 +21,7 @@ from test_telegram import make as make_telegram
 from line_bot import avatars
 from line_bot.app import build_studio
 from line_bot.bot import NO_REPLY, NO_STORY, Kind, Player
-from line_bot.card import Card
+from line_bot.card import PLAYER, Card
 from line_bot.config import Settings
 from line_bot.llm import Message, Refused
 from line_bot.media import (
@@ -426,7 +426,7 @@ def looks(*texts):
 
 
 NEW_CAST = Card.from_dict({**DRESSED, "cast": [{"name": n, "description": "x"} for n in ("久遠", "凜")]})
-BOTH_SCENE = PLACE | {"people": [person(2, "on the left"), person(1, "on the right"), person(0, "behind", "An old man")]}
+BOTH_SCENE = PLACE | {"people": [person(2, "on the left."), person(1, "on the right"), person(0, "behind", "An old man")]}
 
 
 class Painter(Service):
@@ -441,6 +441,14 @@ class Painter(Service):
         color = (len(self.requests) * 40, 0, 0)
         self.image = {"b64_json": base64.b64encode(jpg(color=color, kind="PNG")).decode(), "media_type": "image/png"}
         return super().__call__(request)
+
+
+def test_picture_leaves_the_players_look_undecided():
+    ready()
+    card = OWNED.with_fields(PLAYER, look="")
+    kept, director = Kept(card), Director(SCENE)
+    studio(writer=director).picture(card, RECENT, kept)
+    assert kept.card.user_look == "" and len(director.prompts) == 1
 
 
 def test_looks_and_portraits_are_decided_once_and_reused():
@@ -550,10 +558,10 @@ def test_command_taken_back_before_paying_costs_nothing(make, writer):
 
 
 class FakeStudio:
-    """做出來的檔案內容就是那段回覆；hold 時等到 release 才做好。"""
+    """做出來的檔案內容就是那段回覆；hold 時等到 release 才做好。kept 是存下聲音之後拿回來的設定。"""
 
     def __init__(self):
-        self.hold, self.error, self.casting, self.count = False, None, {}, 0
+        self.hold, self.error, self.casting, self.count, self.kept = False, None, {}, 0, None
         self.started, self.release = threading.Event(), threading.Event()
 
     def make(self, kind, recent, keep):
@@ -562,7 +570,7 @@ class FakeStudio:
         if self.hold:
             assert self.release.wait(5)
         if self.casting:
-            keep(spoken(self.casting))
+            self.kept = keep(spoken(self.casting))
         if self.error:
             raise self.error
         return Media(kind, recent[-1].text.encode(), "scene")
@@ -783,9 +791,50 @@ def test_voices_are_saved_without_undoing_changes_made_meanwhile(room):
     while_making(room, add_npc, "/sound")
     card = room.bot.stories.active("c").card
     assert card.names() == ["公主", "宰相"] and card.voices() == {"公主": "v1"}
+    # 製作接下來用的也是最新的設定
+    assert room.studio.kept.names() == ["公主", "宰相"]
     # 重新開始時沿用
     room.say("/restart 確定")
     assert room.bot.stories.active("c").card.voices() == {"公主": "v1"}
+
+
+def test_voice_waits_while_someone_else_is_changing_the_story(room):
+    room.say("早安")
+    room.studio.casting = {"公主": "v1"}
+
+    async def change_the_story():
+        with room.bot._locks["c"]:
+            room.studio.release.set()
+            await asyncio.sleep(0.2)
+            assert room.studio.kept is None
+
+    while_making(room, change_the_story, "/sound")
+    assert room.bot.stories.active("c").card.voices() == {"公主": "v1"}
+
+
+def test_voice_goes_to_the_story_it_was_decided_for(room):
+    """製作期間玩家開了另一個故事。"""
+    room.say("早安")
+    room.studio.casting = {"公主": "v1"}
+    first = room.bot.stories.active("c").id
+
+    async def open_another():
+        room.bot.stories.start("c", CARD)
+
+    while_making(room, open_another, "/sound")
+    assert room.bot.stories.get(first).card.voices() == {"公主": "v1"}
+    assert room.bot.stories.active("c").id != first and room.bot.stories.active("c").card.voices() == {}
+
+
+def test_voice_decided_after_the_story_is_gone_is_used_this_once(room):
+    room.say("早安")
+    room.studio.casting = {"公主": "v1"}
+
+    async def restart():
+        room.bot.stories.restart(room.bot.stories.active("c"))
+
+    while_making(room, restart, "/sound")
+    assert room.studio.kept.voices() == {"公主": "v1"} and room.bot.stories.active("c").card.voices() == {}
 
 
 def test_failure_is_told_to_the_player(room):

@@ -1,3 +1,5 @@
+import pytest
+
 from line_bot.card import PLAYER, Card
 from line_bot.story import Beat
 
@@ -31,10 +33,24 @@ def test_round_trips_through_its_stored_form():
     assert Card.from_dict(CARD.to_dict()) == CARD
 
 
+def test_same_tells_whether_what_a_film_used_is_still_there():
+    card = CARD.with_fields("公主", voice="v1", portrait="p.jpg")
+    # 沒寫外觀的角色，用到的是空的
+    used = {"公主": {"voice": "v1", "portrait": "p.jpg", "look": ""}, PLAYER: {"look": ""}}
+    assert card.same(used) and card.same({})
+    assert not card.with_fields("公主", voice="v2").same(used)
+    assert not card.with_portrait("公主", "new.jpg").same(used)
+    assert not card.with_fields(PLAYER, look="gray sleeves").same(used)
+    assert not card.same({"路人": {"look": ""}})
+    for fields in ({"voice": "v1"}, {"role": "thief"}, {"look": "gray sleeves", "role": "thief"}, {}):
+        with pytest.raises(TypeError):
+            card.with_fields(PLAYER, **fields)
+
+
 def test_player_look_stays_once_it_is_decided():
     # 這個欄位出現之前存下的設定沒有它
     assert Card.from_dict({k: v for k, v in CARD.to_dict().items() if k != "user_look"}) == CARD
     worn = CARD.with_traits({PLAYER: {"look": "gray sleeves"}})
     assert worn.user_look == "gray sleeves" and Card.from_dict(worn.to_dict()) == worn and worn.looks() == CARD.looks()
     assert worn.with_traits({PLAYER: {"look": "red sleeves"}}).user_look == "gray sleeves"
-    assert worn.with_user_look("red sleeves").user_look == "red sleeves"
+    assert worn.with_fields(PLAYER, look="red sleeves").user_look == "red sleeves"
