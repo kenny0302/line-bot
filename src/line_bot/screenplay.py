@@ -43,6 +43,25 @@ LOOK_SCHEMA = {
 
 LOOK_SYSTEM = "你是日本動畫的角色設計師，替每個角色定下固定的外觀。"
 
+OUTFIT_SCHEMA = object_schema({"look": "玩家的手與袖子，英文"})
+# 這一句會接在每段鏡頭的提示詞裡，而且玩家可以用 /mylook 決定內容：不讓它變成一大段
+LOOK_WORDS = 40
+
+# 影片是玩家的視角，最多只看得到自己的手：只定下那裡看得到的東西
+OUTFIT_PROMPT = """影片是從玩家的眼睛看出去的，玩家最多只看得到自己伸進畫面的手和前臂。替玩家寫下這一部分固定的樣子，之後每段影片都照這份畫，所以要具體到任何人畫出來都一樣。
+- look 是一個英文名詞片語，25 個單字以內，依序寫：膚色與手的樣子、袖子（哪種衣服、顏色、長度；短袖或無袖就寫露出的前臂）、手上或手腕上固定的配件（沒有就不寫）。
+  例如 slender light-skinned hands, the cuffs of a charcoal gray hoodie, a black digital watch on the left wrist。
+- 「玩家想要的樣子」有寫時照它寫，只補上它沒提到的；沒寫時依玩家的身分與世界觀，選平常穿的衣服。
+- 只寫這些：不寫臉、頭髮、身材、名字、表情、動作、手上拿的東西。衣著要適合所有年齡觀看。
+
+<設定>
+{card}
+</設定>
+
+<玩家想要的樣子>
+{wish}
+</玩家想要的樣子>"""
+
 LOOK_PROMPT = """替「要寫的角色」逐一寫下固定的外觀。之後每張圖、每段影片都照這份畫，所以要具體到任何人畫出來都一樣。
 - look 是一個英文名詞片語，40 個單字以內，依序寫：年齡與性別、髮色與髮型、眼睛顏色、平常的衣著與顏色、明顯的特徵。
   例如 a 22-year-old woman with a short black bob, dark brown eyes, wearing a white shirt and a deep blue work apron。
@@ -221,6 +240,7 @@ FILM_PROMPT = f"""把「這一段」拍成 {{count}} 段連續的鏡頭，依序
   前面幾段已經發生的動作都做完了，不要再拍一次。已經放下、交給別人或吃完的東西，就不能還在原來的人手上。原文寫別過臉、低頭時，改成只移開視線。
 - 沒有對白的敘述（動作、表情）放進前後最接近的那段鏡頭的 states 或 action，用肢體演出來。
 - player：玩家最多只看得到自己的手，從畫面下緣伸進來。劇情裡有東西在玩家手上（包括剛被交到手上的），就寫拿著它的那隻手，姿勢自然放鬆，並寫出東西的樣子。只有手上真的沒有東西時，才寫 the player's hands are not visible。
+  膚色、袖子與配件照「玩家的樣子」，會自動帶入，不重寫，也不要寫出和它不同的衣著。
 - action：最多 50 個單字。說話的人除了說話以外的小動作，只動眼神、表情、頭、肩膀或手指，不拉扯衣物；再寫其他人聽到這些話時不出聲的反應，用位置稱呼，例如 the person on the left。表情要和 states 一致。不可以出現新的人或物品，也不要改變誰拿著什麼。
 - moves：people 的每個人各一筆，順序相同。位置整支影片都不變，所以幾乎都填空字串；只有原文明確寫出某個人坐下、站起來或走到別處時，才在那一段替他寫下新的 position，要是空著的地方，並寫明在左邊、中間或右邊，再在 action 演出來。那一段的 states 寫的是他走動之前的樣子，下一段起他才在新的位置。
 
@@ -245,6 +265,10 @@ FILM_PROMPT = f"""把「這一段」拍成 {{count}} 段連續的鏡頭，依序
 
 {_CAST}
 
+<玩家的樣子>
+{{player}}
+</玩家的樣子>
+
 <鏡頭>
 {{shots}}
 </鏡頭>"""
@@ -263,6 +287,8 @@ Reference image {number} shows the same place earlier. Keep its room, furniture,
 SAME_STAGE = """
 Reference image {number} is this same scene. Redraw it with the same camera, composition, room, furniture, objects, light and drawing style, and with everyone in the same spot and at the same size. Change only the expressions, gestures and hands, as described below."""
 HANDS_FREE = "The player's hands are not visible."
+# 接在每段鏡頭對玩家的描述後面，袖子和手才不會每段都不一樣
+PLAYER_LOOK = "Whatever is visible of the player always looks like this: {look}."
 RESTING = "calm neutral expression, both hands empty and relaxed"
 
 MOTION = """2D Japanese anime, clean cel shading. First-person point of view through the player's own eyes. The camera stays still.
@@ -424,6 +450,23 @@ class Screenwriter:
         prompt = LOOK_PROMPT.format(card=card.render(), names=_numbered(names))
         return self._write(LOOK_SYSTEM, prompt, LOOK_SCHEMA, check, refused=failed, failed=failed)
 
+    def player_look(self, card: Card, wish: str = "") -> str:
+        """替玩家寫一句固定的英文：影片裡看得到的手、袖子與配件。wish 是玩家自己想要的樣子。"""
+
+        def check(made: dict) -> str:
+            look = made.get("look")
+            look = look.strip().rstrip(".").strip() if isinstance(look, str) else ""
+            if not look:
+                raise ValueError(f"玩家的樣子的格式不對：{made!r:.200}")
+            if len(look.split()) > LOOK_WORDS:
+                raise ValueError(f"玩家的樣子太長：{len(look.split())} 個單字")
+            _check_english([look])
+            return look
+
+        failed = "你在影片裡的樣子沒有寫成功"
+        prompt = OUTFIT_PROMPT.format(card=card.render(), wish=wish or "（無）")
+        return self._write(LOOK_SYSTEM, prompt, OUTFIT_SCHEMA, check, refused="這個樣子我沒辦法寫", failed=failed)
+
     def scene(self, card: Card, recent: Sequence[Message]) -> Scene:
         """把最後一則回覆寫成插畫的描述。"""
         looks = card.looks()
@@ -477,7 +520,7 @@ class Screenwriter:
             shots, now = [], spots
             for draft, speech in zip(drafts, speeches, strict=True):
                 after = _moved(draft, kept, now)
-                shots.append(_shot(draft, place, speech, kept, now, after))
+                shots.append(_shot(draft, place, speech, kept, now, after, card.user_look))
                 now = after
             same = last if last and made.get("same_place") is True else None
             resting = [_Person(s.name, s.position, RESTING, s.look) for s in spots]
@@ -489,6 +532,7 @@ class Screenwriter:
             **_context(card, recent, FILM_BEFORE),
             last=_stage_notes(last, list(looks)) if last else "（無）",
             cast=_cast_list(looks),
+            player=card.user_look or "（還沒決定）",
             count=len(said),
             shots=_numbered(said),
         )
@@ -638,10 +682,19 @@ def _frame(people: Sequence[_Person], place: str, player: str, reference: str) -
     return Scene(prompt, tuple(p.name for p in people if p.name))
 
 
+def _player(seen: str, look: str) -> str:
+    """seen 是這段鏡頭看得到玩家的什麼；看得到時附上玩家固定的樣子。"""
+    # 模型不一定照抄那一句：引號、大小寫、後面多寫幾個字都算
+    unseen = seen.replace("’", "'").lower().startswith(HANDS_FREE.rstrip(".").lower())
+    if not look or unseen:
+        return seen
+    return f"{seen.rstrip('.')}. {PLAYER_LOOK.format(look=look)}"
+
+
 def _shot(
-    draft: dict, place: str, speech: Speech | None, kept: list[int], now: Sequence[Spot], after: Sequence[Spot]
+    draft: dict, place: str, speech: Speech | None, kept: list[int], now: Sequence[Spot], after: Sequence[Spot], player_look: str
 ) -> Shot:
-    """now、after 是這段開始與結束時每個人的位置。"""
+    """now、after 是這段開始與結束時每個人的位置；player_look 是玩家固定的樣子，空字串表示沒有。"""
     view = _fields(draft, ("player", "action"))
     if not isinstance(draft.get("states"), list):
         raise ValueError("分鏡的 states 不是清單")
@@ -652,6 +705,7 @@ def _shot(
     if not (view["player"] and all(states)):
         raise ValueError("分鏡少了畫面描述")
     _check_english(states)
+    view["player"] = _player(view["player"], player_look)
     people = [_Person(s.name, s.position, state, s.look) for s, state in zip(now, states, strict=True)]
     moving = [f"The person {a.position} moves during this shot and ends up {b.position}." for a, b in zip(now, after, strict=True) if a != b]
     staying = " ".join([*moving, STAYING.format(who="Everyone else" if moving else "Everyone")])

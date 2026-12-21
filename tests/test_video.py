@@ -23,6 +23,7 @@ from test_media import (  # noqa: F401
     RECENT,
     SCENE,
     SISTERS,
+    SLEEVES,
     Director,
     Kept,
     env,
@@ -37,7 +38,7 @@ from test_session import Numbered, Screen
 from line_bot import avatars, dub, media, openrouter
 from line_bot import bot as bot_module
 from line_bot.app import build_studio
-from line_bot.bot import TAIWAN, Kind
+from line_bot.bot import NO_STORY, TAIWAN, Kind
 from line_bot.config import Settings
 from line_bot.llm import Message, Refused
 from line_bot.media import VOICES, Media, MediaError, MediaKind, Studio
@@ -332,14 +333,21 @@ def test_resuming_still_uses_the_scene_it_started_from(last):
     assert studio(service, Director()).film(last.card, NEXT, last).data and "images" not in service.steps()
 
 
+GLOVES = "black leather gloves, the sleeves of a navy trench coat"
+
+
 class Crew:
-    """每次都寫同一份配音稿與分鏡；prompts 是寫過的提示詞。"""
+    """每次都寫同一份配音稿與分鏡；prompts 是寫過的提示詞，sleeves 是替玩家寫的樣子（例外會丟出來）。"""
 
     def __init__(self):
-        self.prompts = []
+        self.prompts, self.sleeves = [], GLOVES
 
     def structured(self, system, prompt, schema):
         self.prompts.append(prompt)
+        if "look" in schema["properties"]:
+            if isinstance(self.sleeves, Exception):
+                raise self.sleeves
+            return {"look": self.sleeves}
         return SCRIPT if "lines" in schema["properties"] else BOARD
 
 
@@ -1103,3 +1111,127 @@ def test_video_settings_that_cannot_work_stop_the_start(models, change):
     with pytest.raises(RuntimeError, match="VIDEO"):
         Settings.from_env()
 
+
+
+BARE = OWNED.with_user_look("")
+ROLLED = "tanned hands, rolled-up white shirt sleeves"
+
+
+def worn(look):
+    return f"Whatever is visible of the player always looks like this: {look}."
+
+
+def test_player_gets_a_look_the_first_time_and_keeps_it():
+    kept, service, director = Kept(BARE), Service(), Director({"look": f" {ROLLED}. "}, SCRIPT, BOARD)
+    studio(service, director).film(BARE, RECENT, kept)
+    assert kept.card.user_look == ROLLED and "<玩家想要的樣子>\n（無）" in director.prompts[0]
+    staging, frame = (prompt for prompt, _ in images(service))
+    assert worn(ROLLED) in frame and worn(ROLLED) in service.body("videos")["prompt"] and ROLLED not in staging
+    assert f"<玩家的樣子>\n{ROLLED}\n" in director.prompts[2]
+    # 下一段不再寫一次，照同一句畫
+    later, service = [*RECENT, Message("user", "kenny：嗯"), Message("assistant", "[公主] 「哼。」")], Service()
+    studio(service, Director(SCRIPT, BOARD)).film(kept.card, later, kept)
+    assert worn(ROLLED) in images(service)[-1][0]
+
+
+@pytest.mark.parametrize(
+    "written",
+    ["the player's hands are not visible", "The player's hands are not visible.", "The player’s hands are not visible in this shot."],
+    ids=["as-asked", "sentence", "curly-and-longer"],
+)
+def test_look_is_left_out_where_the_player_is_not_seen(written):
+    unseen = PAIR_SHOT | {"player": written, "action": "He smiles."}
+    service = Service()
+    studio(service, Director(TALK_SCRIPT, TALK_BOARD | {"shots": [PAIR_SHOT, unseen]})).film(PAIR, TALK, Kept(PAIR))
+    prompts = [b["prompt"] for s, b in service.requests if s in ("images", "videos")]
+    assert len(prompts) == 5 and {("bowl" in p, worn(SLEEVES) in p) for p in prompts} == {(True, True), (False, False)}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [RuntimeError("down"), {"look": "公主的袖子"}, {"look": " . "}, {}, {"look": "gray sleeves and " * 14}],
+    ids=["down", "chinese", "only-a-dot", "missing", "too-long"],
+)
+def test_film_is_never_paid_for_when_the_look_cannot_be_written(answer):
+    kept, service = Kept(BARE), Service()
+    with pytest.raises(MediaError, match="影片沒有做出來：你在影片裡的樣子沒有寫成功"):
+        studio(service, Director(answer)).film(BARE, RECENT, kept)
+    assert (service.steps(), kept.claimed, kept.card.user_look) == ([], 0, "")
+
+
+@pytest.fixture
+def wardrobe(tmp_path):
+    """故事拍好了一支影片、還沒送到的 bot：再打一次 /video 會拿到同一支。"""
+    service, crew = Service(), Crew()
+    bot = make_bot(Numbered(), StoryStore(tmp_path / "s.db"), studio=studio(service, crew))
+    story = bot.stories.start("a", OWNED)
+    bot.stories.record_turn(story.id, RECENT[1].text, RECENT[2].text)
+    bot.respond("/video", "a")
+    return bot, service, crew
+
+
+def say(bot, text, chat="a"):
+    return bot.respond(text, chat).beats[0].text
+
+
+def test_player_changes_their_look_and_the_same_reply_is_filmed_again(wardrobe):
+    bot, service, crew = wardrobe
+    assert SLEEVES in say(bot, "/mylook")
+    assert GLOVES in say(bot, "/mylook 黑色皮手套") and "<玩家想要的樣子>\n黑色皮手套\n" in crew.prompts[-1]
+    assert bot.stories.active("a").card.user_look == GLOVES and GLOVES in say(bot, "/mylook")
+    paid = service.steps().count("videos")
+    assert bot.respond("/video", "a").kind is Kind.MEDIA
+    films = [b["prompt"] for s, b in service.requests if s == "videos"]
+    assert len(films) == paid + 1 and worn(GLOVES) in films[-1] and SLEEVES not in films[-1]
+
+
+@pytest.mark.parametrize(
+    "trouble, told", [(Refused(), "這個樣子我沒辦法寫"), (RuntimeError("down"), "沒有寫成功"), ("公主的袖子", "沒有寫成功")], ids=["refused", "down", "chinese"]
+)
+def test_look_that_could_not_be_written_changes_nothing(wardrobe, fast, trouble, told):
+    bot, service, crew = wardrobe
+    crew.sleeves = trouble
+    assert told in say(bot, "/mylook 黑色皮手套")
+    assert bot.stories.active("a").card.user_look == SLEEVES
+    # 拍好的那一支還能用：直接再給一次，不重接
+    fast.setattr(media, "join", lambda clips: 1 / 0)
+    assert bot.respond("/video", "a").kind is Kind.MEDIA and service.steps().count("videos") == 1
+
+
+def test_look_needs_a_story_and_films(wardrobe, tmp_path):
+    bot, _, crew = wardrobe
+    asked = len(crew.prompts)
+    assert say(bot, "/mylook", "nowhere") == NO_STORY and say(bot, "/mylook 手套", "nowhere") == NO_STORY
+    assert len(crew.prompts) == asked
+    # 沒有製作功能，或只開了圖片與語音：不寫，也不說下一次 /video 會用
+    for number, made in enumerate([None, studio(writer=crew, video_model=None)]):
+        plain = make_bot(Numbered(), StoryStore(tmp_path / f"{number}.db"), studio=made)
+        plain.stories.start("a", BARE)
+        assert "還沒決定" in say(plain, "/mylook") and "沒有開啟影片功能" in say(plain, "/mylook 手套")
+        assert (plain.stories.active("a").card.user_look, len(crew.prompts)) == ("", asked)
+
+
+def test_look_written_for_the_first_film_stays_with_the_story(tmp_path):
+    service, crew = Service(), Crew()
+    bot = make_bot(Numbered(), StoryStore(tmp_path / "s.db"), studio=studio(service, crew))
+    story = bot.stories.start("a", BARE)
+    for reply in ("[公主] 「哼。」", "[公主] 「早。」"):
+        bot.stories.record_turn(story.id, "kenny：嗯", reply)
+        deliver(bot.respond("/video", "a"))
+        assert bot.stories.active("a").card.user_look == GLOVES
+    films = [b["prompt"] for s, b in service.requests if s == "videos"]
+    assert len(films) == 2 and all(worn(GLOVES) in prompt for prompt in films)
+    assert sum("<玩家想要的樣子>" in prompt for prompt in crew.prompts) == 1
+
+
+def test_film_finished_before_players_had_a_look_is_still_handed_over():
+    """上一版拍好、還沒送到的影片沒有記玩家的樣子：不重拍。"""
+    film(studio())
+    takes = Takes(PORTRAITS / "films", tuple(m.text for m in RECENT))
+    used = json.loads(takes.find("used"))
+    made, old = takes.find(["film", used]), {name: traits for name, traits in used.items() if name}
+    assert made and old != used
+    takes.put("used", json.dumps(old).encode())
+    takes.put(["film", old], made)
+    service, card = Service(), OWNED.with_traits({"公主": {"voice": VOICES[1].id}}).with_user_look(GLOVES)
+    assert studio(service, Director()).film(card, RECENT, Kept(card)).data == made and service.steps() == []

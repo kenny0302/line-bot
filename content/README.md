@@ -37,4 +37,5 @@ content/
 | `intro` | | 簡介 |
 | `world` | | 世界觀與舞台 |
 | `user_role` | | 玩家扮演的身分 |
+| `user_look` | | 影片裡看得到的玩家：手、袖子、配件，一句英文，例如 `light-skinned hands, the cuffs of a gray hoodie, a black watch on the left wrist`。`/video` 每段鏡頭都照這句畫。省略時由 AI 依 `user_role` 寫一次 |
 | `opening` | | 劇本格式開場，每段 `[角色名]` 或 `[旁白]` 開頭；省略則用第一個角色的開場白 |

@@ -179,7 +179,7 @@ def test_what_can_and_cannot_be_done_while_a_reply_is_written(tmp_path):
             await asyncio.sleep(0.01)
         try:
             # 只是查看的指令不用等
-            for text in ("/help", "/whoami", "/cast", "/recap", "/name", "/play", "/switch", "/voice"):
+            for text in ("/help", "/whoami", "/cast", "/recap", "/name", "/play", "/switch", "/voice", "/mylook"):
                 await asyncio.wait_for(session.handle(None, text, KENNY), 2)
             # 會改故事的要等
             change = asyncio.create_task(session.handle(None, Picture("avatar", "公主", 10, picture), KENNY))

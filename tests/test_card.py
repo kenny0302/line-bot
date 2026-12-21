@@ -1,4 +1,4 @@
-from line_bot.card import Card
+from line_bot.card import PLAYER, Card
 from line_bot.story import Beat
 
 CARD = Card(
@@ -29,3 +29,12 @@ def test_opening_beats_and_player_view():
 
 def test_round_trips_through_its_stored_form():
     assert Card.from_dict(CARD.to_dict()) == CARD
+
+
+def test_player_look_stays_once_it_is_decided():
+    # 這個欄位出現之前存下的設定沒有它
+    assert Card.from_dict({k: v for k, v in CARD.to_dict().items() if k != "user_look"}) == CARD
+    worn = CARD.with_traits({PLAYER: {"look": "gray sleeves"}})
+    assert worn.user_look == "gray sleeves" and Card.from_dict(worn.to_dict()) == worn and worn.looks() == CARD.looks()
+    assert worn.with_traits({PLAYER: {"look": "red sleeves"}}).user_look == "gray sleeves"
+    assert worn.with_user_look("red sleeves").user_look == "red sleeves"

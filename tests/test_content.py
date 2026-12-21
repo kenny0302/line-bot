@@ -43,7 +43,7 @@ def content(tmp_path):
     })
     write(root / "characters" / "cat.yaml", {"name": "黑貓", "description": "會說話的貓"})
     write(root / "scenarios" / "duo.yaml", {
-        "title": "雙人劇本", "cast": ["lion", "cat"], "user_role": "同居人",
+        "title": "雙人劇本", "cast": ["lion", "cat"], "user_role": "同居人", "user_look": "gray hoodie sleeves",
         "opening": "[旁白] 夜晚。\n[黑貓] 「喵。」",
     })
     write(root / "scenarios" / "broken.yaml", {"title": "壞掉", "cast": ["nobody"]})
@@ -60,6 +60,7 @@ def test_library_loads_scenarios_and_avatars(lib, tmp_path):
     solo = lib.find("lion")
     assert solo.opening == "[測試獅] （她從沙發上抬頭）「你終於回來啦～」"
     assert lib.find("1").id == "duo" and lib.find("9") is None
+    assert (lib.find("duo").to_card().user_look, solo.to_card().user_look) == ("gray hoodie sleeves", "")
     with Image.open(tmp_path / "avatars" / solo.cast[0].avatar) as im:
         assert im.format == "PNG" and im.size == (256, 256)
 

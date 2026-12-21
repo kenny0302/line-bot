@@ -22,7 +22,7 @@ import httpx
 
 from . import story as st
 from .avatars import portrait_jpg
-from .card import Card, Traits
+from .card import PLAYER, Card, Traits
 from .dub import GAP, dub, join, last_frame, speech_seconds, split_text
 from .llm import Message, Provider
 from .openrouter import LONGEST_CLIP, OpenRouter, OrderLost, Picture, ServiceError
@@ -105,7 +105,7 @@ class Commission(Protocol):
     """一次指令的委託人，替 Studio 連到故事、玩家與每日額度。"""
 
     def keep(self, traits: Traits) -> Card:
-        """存下剛替角色決定的聲音、外觀或立繪，回傳補好的設定。做到一半失敗時，已經存下的下次不會重做。"""
+        """存下剛替角色決定的聲音、外觀或立繪，或替玩家決定的樣子，回傳補好的設定。做到一半失敗時，已經存下的下次不會重做。"""
 
     def check(self) -> None:
         """玩家已經收回指令或那段回覆時丟 Cancelled；每次要花錢之前都會問。"""
@@ -243,7 +243,7 @@ def _duration(takes: Sequence[_Take]) -> int:
 class _Attempt:
     """一次 film：做到哪裡、角色目前的設定、這次有沒有花錢拍影片。
 
-    used 是影片實際用到的聲音、外觀、立繪：角色名 → 欄位 → 值。
+    used 是影片實際用到的聲音、外觀、立繪：角色名 → 欄位 → 值；PLAYER 是玩家的樣子。
     """
 
     done: Takes
@@ -279,7 +279,8 @@ class _Attempt:
         """已經拍好的成品；片中的角色後來換了聲音或樣子就不算。"""
         if not (saved := self.done.find("used")):
             return None
-        now = {"voice": self.card.voices(), "look": self.card.looks(), "portrait": self.card.portraits()}
+        looks = self.card.looks() | {PLAYER: self.card.user_look}
+        now = {"voice": self.card.voices(), "look": looks, "portrait": self.card.portraits()}
         self.used = json.loads(saved)
         if all(now[trait].get(name) == value for name, traits in self.used.items() for trait, value in traits.items()):
             return self.done.find(["film", self.used])
@@ -300,7 +301,7 @@ class _Attempt:
 class Studio:
     """picture、reading、film 的 recent 是最近的對話，最後一則是要做成圖片、語音或影片的回覆。
 
-    三者失敗時都只丟 MediaError，玩家收回指令時丟 Cancelled。角色第一次用到的聲音、外觀、立繪在這裡決定。
+    三者失敗時都只丟 MediaError，玩家收回指令時丟 Cancelled。角色第一次用到的聲音、外觀、立繪，以及玩家在影片裡的樣子，在這裡決定。
     """
 
     def __init__(
@@ -347,6 +348,15 @@ class Studio:
             return card
         looks = self._writer.looks(card, names)
         return commission.keep({name: {"look": look} for name, look in zip(names, looks, strict=True)})
+
+    def outfit(self, card: Card, wish: str) -> str:
+        """照玩家想要的樣子，寫下影片裡固定的那一句英文。"""
+        if not self._service.video_model:
+            raise MediaError("這個 bot 沒有開啟影片功能（VIDEO_MODEL 沒有設定）")
+        try:
+            return self._writer.player_look(card, wish)
+        except NotWritten as e:
+            raise MediaError(str(e)) from None
 
     def _portrait(self, card: Card, name: str) -> Path | None:
         filename = card.portraits().get(name)
@@ -433,6 +443,8 @@ class Studio:
     def _produce(self, attempt: _Attempt, recent: Sequence[Message]) -> bytes:
         # 外觀、配音與分鏡是免費的：都能用了才開始花錢
         self._design(attempt.card, attempt)
+        if not attempt.card.user_look:
+            attempt.keep({PLAYER: {"look": self._writer.player_look(attempt.card)}})
         groups = _group(self._rehearse(attempt, recent)) or [[]]
         seconds = sum(map(_duration, groups))
         if seconds > FILM_SECONDS:
@@ -510,13 +522,15 @@ class Studio:
             return board
 
         board = attempt.done.value(
-            ["board", [s and asdict(s) for s in speeches]],
+            # 分鏡裡寫了玩家的樣子：改了就重寫
+            ["board", [s and asdict(s) for s in speeches], card.user_look],
             lambda: self._writer.storyboard(card, recent, speeches, attempt.commission.stage()),
             load,
         )
         for spot in board.start.spots:
             if spot.name:
                 attempt.used[spot.name]["look"] = spot.look
+        attempt.used[PLAYER]["look"] = card.user_look
         return board
 
     def _set_up(self, attempt: _Attempt, board: Storyboard, portraits: dict[str, Path]) -> Path:

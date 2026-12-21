@@ -48,7 +48,10 @@ RECENT = [
     Message("assistant", "[旁白] 夜深了。\n[公主] （轉過身）「哼。」"),
 ]
 LOOK = "a young woman with long silver hair and a white dress"
-PRINCESS = Card.from_dict({**CARD.to_dict(), "cast": [{"name": "公主", "description": "銀色長髮，傲嬌", "look": LOOK}]})
+SLEEVES = "light-skinned hands, the cuffs of a gray hoodie"
+# 玩家的樣子已經決定好的故事
+DRESSED = CARD.to_dict() | {"user_look": SLEEVES}
+PRINCESS = Card.from_dict({**DRESSED, "cast": [{"name": "公主", "description": "銀色長髮，傲嬌", "look": LOOK}]})
 
 
 class Director:
@@ -235,7 +238,7 @@ def test_who_reads_what(reply, lines):
     assert reading_lines(PRINCESS, reply) == [Line(*line) for line in lines]
 
 
-SISTERS = Card.from_dict({**CARD.to_dict(), "cast": [{"name": n, "description": "x"} for n in ("久遠", "凜", "管家")]})
+SISTERS = Card.from_dict({**DRESSED, "cast": [{"name": n, "description": "x"} for n in ("久遠", "凜", "管家")]})
 BOTH = [Message("assistant", "[久遠] 「早。」\n[凜] 「哼。」\n[久遠] 「走吧。」")]
 
 
@@ -282,7 +285,7 @@ def test_unusable_choice_of_voice_still_gives_everyone_their_own(cast):
 def test_voice_is_shared_with_the_same_gender_when_all_are_taken():
     women = {f"女{i}": v.id for i, v in enumerate(VOICES) if v.gender == "女"}
     cast = [{"name": n, "description": "x"} for n in [*women, "久遠", "凜"]]
-    card = Card.from_dict({**CARD.to_dict(), "cast": cast}).with_traits(spoken(women))
+    card = Card.from_dict({**DRESSED, "cast": cast}).with_traits(spoken(women))
     _, casting = voices_used(card, three(久遠=2, 凜=7))
     assert casting == {"久遠": VOICES[1].id, "凜": VOICES[6].id}
 
@@ -422,7 +425,7 @@ def looks(*texts):
     return {"looks": [{"number": 9, "look": text} for text in texts]}
 
 
-NEW_CAST = Card.from_dict({**CARD.to_dict(), "cast": [{"name": n, "description": "x"} for n in ("久遠", "凜")]})
+NEW_CAST = Card.from_dict({**DRESSED, "cast": [{"name": n, "description": "x"} for n in ("久遠", "凜")]})
 BOTH_SCENE = PLACE | {"people": [person(2, "on the left"), person(1, "on the right"), person(0, "behind", "An old man")]}
 
 

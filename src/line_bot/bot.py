@@ -569,6 +569,28 @@ class Bot:
 
         return self._change_card(chat_id, change, name) or f"已更新「{name}」的聲音，下一次 /sound、/video 開始使用"
 
+    def set_player_look(self, chat_id: str, wish: str) -> str:
+        """玩家在影片裡的樣子（手、袖子、配件）；沒有參數時顯示目前的。"""
+        if not wish:
+            s = self.stories.active(chat_id)
+            if not s:
+                return NO_STORY
+            now = s.card.user_look or "還沒決定，第一次 /video 時會依你的身分寫好"
+            return f"影片裡你的手與袖子：{now}\n想換就在 /mylook 後面描述，例如：\n/mylook 深藍色風衣的袖子，黑色皮手套"
+        studio = self.studio
+        if not studio:
+            return "這個 bot 沒有開啟影片功能（VIDEO_MODEL 沒有設定）"
+        looks: list[str] = []
+
+        def change(s: Story) -> Card | str:
+            try:
+                looks.append(studio.outfit(s.card, wish))
+            except MediaError as e:
+                return str(e)
+            return s.card.with_user_look(looks[0])
+
+        return self._change_card(chat_id, change) or f"已更新影片裡你的手與袖子，下一次 /video 開始使用：\n{looks[0]}"
+
     def add_npc(self, chat_id: str, idea: str) -> str:
         if not idea:
             return "請在 /addnpc 後面描述新角色，例如：\n/addnpc 神秘的流浪吟遊詩人，似乎認識公主"
@@ -999,6 +1021,15 @@ COMMANDS: dict[str, Command] = {
             "查看或更換角色的聲音",
             "查看角色的聲音；「/voice 角色 編號」更換",
             arg="角色與編號",
+            views=_without_arg,
+        ),
+        Command(
+            "mylook",
+            lambda b, r: notice(b.set_player_look(r.chat_id, r.arg)),
+            "查看或更換影片裡你的手與袖子",
+            "查看影片裡你的手與袖子；「/mylook 描述」更換",
+            arg="描述",
+            arg_optional=True,
             views=_without_arg,
         ),
         Command(

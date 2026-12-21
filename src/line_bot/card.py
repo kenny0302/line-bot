@@ -6,8 +6,10 @@ from dataclasses import dataclass, replace
 
 from .story import NPC_FIELDS, STORY_FIELDS, Beat, parse_script
 
-# 角色名 → 要補上的 voice、look、portrait
+# 角色名 → 要補上的 voice、look、portrait；PLAYER 是玩家，只有 look
 type Traits = dict[str, dict[str, str]]
+# 角色不能沒有名字，所以不會和角色撞名
+PLAYER = ""
 
 
 def is_authored(npc: dict) -> bool:
@@ -38,6 +40,8 @@ class Card:
     user_role: str
     cast: tuple[dict, ...]
     opening_scene: str
+    # 影片裡看得到的玩家（手、袖子、配件）：一句固定的英文；空字串表示還沒寫
+    user_look: str = ""
 
     def __post_init__(self):
         # LLM 不一定照 schema 回覆；沒有名字的角色會讓之後每個用到名字的地方出錯
@@ -61,6 +65,7 @@ class Card:
             user_role=card.get("user_role", ""),
             cast=cast,
             opening_scene=card.get("opening_scene", ""),
+            user_look=card.get("user_look", ""),
         )
 
     def to_dict(self) -> dict:
@@ -70,6 +75,7 @@ class Card:
             "user_role": self.user_role,
             "cast": list(self.cast),
             "opening_scene": self.opening_scene,
+            "user_look": self.user_look,
         }
 
     def names(self) -> list[str]:
@@ -99,12 +105,16 @@ class Card:
         return {npc["name"]: npc["portrait"] for npc in self.cast if npc.get("portrait")}
 
     def with_traits(self, traits: Traits) -> Card:
-        """補上聲音、外觀、立繪；已經有的不變。"""
+        """補上角色的聲音、外觀、立繪，以及玩家的樣子；已經有的不變。"""
 
         def fill(npc: dict) -> dict:
             return npc | {k: v for k, v in traits.get(npc["name"], {}).items() if not npc.get(k)}
 
-        return replace(self, cast=tuple(fill(npc) for npc in self.cast))
+        player = self.user_look or traits.get(PLAYER, {}).get("look", "")
+        return replace(self, cast=tuple(fill(npc) for npc in self.cast), user_look=player)
+
+    def with_user_look(self, look: str) -> Card:
+        return replace(self, user_look=look)
 
     def opening_beats(self) -> list[Beat]:
         return parse_script(self.opening_scene, self.names())
