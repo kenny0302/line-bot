@@ -27,6 +27,12 @@ HEARD_LANGUAGE = "zh"
 # Fish 的轉寫結果夾著說話人與語氣的標記，例如 <|speaker:0|>、[语气平静]
 _MARKS = re.compile(r"<\|[^|>]*\|>|\[[^\[\]]*\]")
 
+# OpenRouter 說明是哪一種額度不夠（limit_source）→ 給玩家看的原因
+LIMITS = {
+    "openrouter_key_limit": "API key 的使用額度用完了，請管理者到 OpenRouter 調高",
+    "openrouter_in_flight_budget": "同時進行的請求太多，暫時超過可用餘額，請過幾分鐘再試",
+}
+
 _sleep = time.sleep
 
 
@@ -70,6 +76,14 @@ def _trusted(url: str) -> str:
     if parts.scheme != "https" or not f".{parts.hostname}".endswith(".openrouter.ai"):
         raise ValueError(f"不是 OpenRouter 的網址：{parts.hostname}")
     return url
+
+
+def _limit_source(response: httpx.Response) -> str:
+    """錯誤回應裡的 limit_source；沒有或格式不對時是空字串。"""
+    try:
+        return str(response.json()["error"]["metadata"]["limit_source"])
+    except (ValueError, KeyError, TypeError):
+        return ""
 
 
 class OpenRouter:
@@ -207,6 +221,9 @@ class OpenRouter:
             return response
         log.warning("%s failed: model=%s %s %.500s", path, body["model"], response.status_code, response.text)
         match response.status_code:
+            # 額度的問題也會回 403，要和內容被擋下分開
+            case 402 | 403 if (source := _limit_source(response)) in LIMITS:
+                raise ServiceError(LIMITS[source])
             case 402:
                 raise ServiceError("OpenRouter 的餘額不足")
             case 429:

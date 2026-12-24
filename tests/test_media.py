@@ -230,6 +230,28 @@ def test_service_errors_are_explained_and_not_retried(status, reason):
         assert len(service.requests) == 1
 
 
+@pytest.mark.parametrize(
+    ("status", "source", "reason"),
+    [
+        (403, "openrouter_key_limit", "使用額度用完了"),
+        (402, "openrouter_in_flight_budget", "過幾分鐘再試"),
+        (403, "something_new", "內容被擋下"),
+        (402, "something_new", "餘額不足"),
+    ],
+)
+def test_spending_limits_are_not_blamed_on_the_content(status, source, reason):
+    service = Service(images=httpx.Response(status, json={"error": {"code": status, "message": "no", "metadata": {"limit_source": source}}}))
+    with pytest.raises(MediaError, match=reason):
+        studio(service).picture(PRINCESS, RECENT, Kept(PRINCESS))
+    assert len(service.requests) == 1
+
+
+@pytest.mark.parametrize("body", ["not json", "[]", '{"error": "no"}', '{"error": {"metadata": null}}'])
+def test_unreadable_refusal_is_still_explained(body):
+    with pytest.raises(MediaError, match="內容被擋下"):
+        studio(Service(images=httpx.Response(403, text=body))).picture(PRINCESS, RECENT, Kept(PRINCESS))
+
+
 def test_timeout_is_not_retried():
     service = Service(images=httpx.ReadTimeout("slow"))
     with pytest.raises(MediaError, match="稍後再試"):
