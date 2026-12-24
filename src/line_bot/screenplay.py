@@ -186,7 +186,14 @@ IMAGE_PROMPT = f"""替「這一段」選一個最有代表性的瞬間，寫成�
 
 {_CAST}"""
 
-ILLUSTRATION = """Detailed Japanese light novel illustration, clean anime line art.
+# 畫風跟著立繪；都不在角色名單上時沒有立繪可以照
+LIKE_PORTRAITS = (
+    "2D Japanese anime illustration in the drawing style of the character reference images: the same line work, colors, shading, "
+    "skin and light. Where they differ, draw everyone in the style most of them share."
+)
+OWN_STYLE = "2D Japanese anime illustration, clean line art."
+
+ILLUSTRATION = """{style}
 {people}
 Place: {place}
 Camera: {camera}
@@ -273,9 +280,11 @@ FILM_SCHEMA = object_schema(
             "items": object_schema(
                 {
                     "player": "鏡頭開始時看得到玩家的什麼，英文",
-                    "action": "這段鏡頭裡每個人的小動作與反應，英文",
+                    "action": "這段鏡頭裡說話的人的小動作，英文；沒有人說話時寫每個人的",
+                    "reactions": "其他人的反應，英文；沒有就填空字串",
                 },
                 {
+                    "wide": {"type": "boolean", "description": "這段是不是一定要看到說話的人以外的人，或玩家的手"},
                     "states": {
                         "type": "array",
                         "description": "鏡頭開始時每個人的表情、手勢與雙手，英文；筆數和順序與 people 相同",
@@ -309,11 +318,16 @@ FILM_PROMPT = f"""把「這一段」拍成 {{count}} 段連續的鏡頭，依序
 再照時間順序寫每段鏡頭。每段會分開交給不同的模型，所以每一段都要單獨看得懂，而且彼此不能矛盾：
 - states：people 的每個人各一句，順序相同，最多 30 個單字：那段開始那一刻的表情、手勢，以及每隻手拿什麼或放在哪裡（空手也要寫）。不寫位置，也不寫坐著、站著或走動，那些由 position 與 moves 決定；不重寫長相與衣著。
   前面幾段已經發生的動作都做完了，不要再拍一次。已經放下、交給別人或吃完的東西，就不能還在原來的人手上。原文寫別過臉、低頭時，改成只移開視線。
-- 沒有對白的敘述（動作、表情）放進前後最接近的那段鏡頭的 states 或 action，用肢體演出來。
+- 沒有對白的敘述（動作、表情）放進前後最接近的那段鏡頭的 states、action 或 reactions，用肢體演出來。
 - player：玩家最多只看得到自己的手，從畫面下緣伸進來。劇情裡有東西在玩家手上（包括剛被交到手上的），就寫拿著它的那隻手，姿勢自然放鬆，並寫出東西的樣子。只有手上真的沒有東西時，才寫 the player's hands are not visible。
   膚色、袖子與配件會自動帶入，這裡不要寫。
-- action：最多 50 個單字。說話的人除了說話以外的小動作，只動眼神、表情、頭、肩膀或手指，不拉扯衣物；再寫其他人聽到這些話時不出聲的反應，用位置稱呼，例如 the person on the left。表情要和 states 一致。不可以出現新的人或物品，也不要改變誰拿著什麼。
-- moves：people 的每個人各一筆，順序相同。位置整支影片都不變，所以幾乎都填空字串；只有原文明確寫出某個人坐下、站起來或走到別處時，才在那一段替他寫下新的 position，要是空著的地方，並寫明在左邊、中間或右邊，再在 action 演出來。那一段的 states 寫的是他走動之前的樣子，下一段起他才在新的位置。
+- wide：填 false 的那段只拍說話的人，看不到別人，也看不到玩家的手。只有這兩種情形填 true：說話的人以外，有人做了劇情裡重要的動作，例如拔劍、倒下、抱住別人；或玩家的手拿著東西、碰到別人、正在接或遞東西。
+  別人只是聽著、點頭、換表情，或玩家的手只是放著、垂著時，都填 false。
+  重要的動作在那段的 states 寫成剛做完的樣子，例如劍已經握在手上，開頭圖才畫得出來。
+- action：最多 30 個單字。說話的人除了說話以外的小動作，只動眼神、表情、頭、肩膀或手指，不拉扯衣物。只寫說話的人，不要提到其他人；沒有人說話的鏡頭才寫每個人的動作。
+- reactions：最多 30 個單字。其他人不出聲的反應與動作，用位置稱呼，例如 the person on the left；沒有別人就填空字串。
+  action 與 reactions 的表情要和 states 一致，不可以出現新的人或物品，也不要改變誰拿著什麼。
+- moves：people 的每個人各一筆，順序相同。位置整支影片都不變，所以幾乎都填空字串；只有原文明確寫出某個人坐下、站起來或走到別處時，才在那一段替他寫下新的 position，要是空著的地方，並寫明在左邊、中間或右邊，再演出來：說話的人寫在 action，其他人寫在 reactions。那一段的 states 寫的是他走動之前的樣子，下一段起他才在新的位置。
 
 - 「前文」與設定只用來看懂這一段；不要畫出還沒發生的事或角色的秘密。
 - 畫面要適合所有年齡：不裸露、沒有性行為、不血腥。原文有這類內容時，改拍同一幕的表情或氣氛。
@@ -345,7 +359,7 @@ FILM_PROMPT = f"""把「這一段」拍成 {{count}} 段連續的鏡頭，依序
 </鏡頭>"""
 
 # 定場圖、開頭圖與動作用同一份欄位組成，才不會一個說碗在桌上、一個說在手上
-FRAME = """2D Japanese anime screenshot, clean cel shading. First-person point of view: the camera is the player's own eyes.{reference}
+FRAME = """{style} First-person point of view: the camera is the player's own eyes.{reference}
 Bottom foreground: {player}
 In front of the camera, exactly {count}, each shown only once:
 {people}
@@ -353,13 +367,28 @@ Place: {place}
 Suitable for all ages. No text, no speech bubbles, no subtitles."""
 # 接在定場圖的提示詞後面。上次的場景換了人或位置：房間照舊，人重畫
 SAME_ROOM = """
+Reference image {number} shows the same place earlier. Keep its room, furniture, light and camera, but not its people or its drawing style: draw only the people described above."""
+# 畫風還固定的那一版寫的分鏡要用原本的文字：定場圖照整段提示詞認，差一個字就會重畫，拍好的片段也要重新付費。
+# 半成品只留兩天，這一版部署滿兩天後可以刪掉
+SAME_ROOM_BEFORE = """
 Reference image {number} shows the same place earlier. Keep its room, furniture, light, camera and drawing style, but not its people: draw only the people described above."""
 # 每張開頭圖都照定場圖（或上一次有人走動後的畫面）改，人和東西才不會跳來跳去
 SAME_STAGE = """
 Reference image {number} is this same scene. Redraw it with the same camera, composition, room, furniture, objects, light and drawing style, and with everyone in the same spot and at the same size. Change only the expressions, gestures and hands, as described below."""
 RESTING = "calm neutral expression, both hands empty and relaxed"
 
-MOTION = """2D Japanese anime, clean cel shading. First-person point of view through the player's own eyes. The camera stays still.
+# 說話者的中近景。人在畫面裡太小時，影片模型會自己把他拉到鏡頭前，臉也重新編一張，所以一開始就畫近。
+# 不附定場圖：附了會照遠景的構圖畫，或是同一個人畫兩次
+CLOSE = """{style} First-person point of view: the camera is the player's own eyes, looking straight at one person.
+Medium close-up of exactly 1 person, shown only once, filling the middle of the picture from the waist up, with the whole head in the picture and the face large, clear and turned to the camera.
+This person is {person}
+In the room this person is here: {position}. The view has already moved close to them, so they are large in the middle of the picture, not far away.
+Place: {place}
+Only the part of the place right behind this person is visible, softly out of focus.
+{player}
+Suitable for all ages. No text, no speech bubbles, no subtitles."""
+
+MOTION = """2D Japanese anime in exactly the drawing style of the first frame: the same line work, colors, shading, skin and light. First-person point of view through the player's own eyes. The camera stays still.
 There are exactly {count}, the same as in the first frame; nobody else ever appears and nobody is shown twice. {staying}
 Everyone's face, hair and clothes stay exactly as in the first frame. Everyone keeps holding exactly what they hold in it, and nothing new appears. {player}
 {action}
@@ -388,7 +417,7 @@ class Scene:
 
     @classmethod
     def load(cls, saved: dict, stage: bool) -> "Scene":
-        """從 asdict 存成的 JSON 還原。附不附場景圖看它是分鏡裡的哪一張，由 stage 給，不看存的值。"""
+        """從 asdict 存成的 JSON 還原。附不附場景圖由 stage 給。"""
         return cls(saved["prompt"], tuple(saved["people"]), stage)
 
 
@@ -412,8 +441,8 @@ class Shot:
     @classmethod
     def load(cls, saved: dict) -> "Shot":
         """從 asdict 存成的 JSON 還原。"""
-        # 每段的開頭圖都附場景圖
-        return cls(Scene.load(saved["frame"], True), saved["motion"], saved["moves"])
+        # 還沒有中近景的那一版沒有記附不附場景圖：每段都附
+        return cls(Scene.load(saved["frame"], saved["frame"].get("stage", True)), saved["motion"], saved["moves"])
 
 
 @dataclass(frozen=True)
@@ -421,6 +450,7 @@ class Stage:
     """影片的場景：地點、每個人的位置與衣著，以及畫出這些的圖。player_outfit 是玩家的衣著，空字串表示和平常一樣；
     player_look 是那時玩家固定的樣子。away 是不在這支影片裡、但之前換過衣服的人，position 是上次入鏡的位置。
 
+    style 是畫圖時要求的畫風，空字串是畫風還固定的那一版畫的。
     picture 是圖的檔名，空字串表示沒有相符的圖；portraits 是畫的時候每個人的立繪（角色名 → 檔名）。兩者由 Studio 填上。
     """
 
@@ -431,6 +461,7 @@ class Stage:
     player_outfit: str = ""
     player_look: str = ""
     away: tuple[Spot, ...] = ()
+    style: str = ""
 
     def outfits(self, card: Card) -> tuple[tuple[Spot, ...], str]:
         """現在還算數的衣著：（換過衣服的人，玩家的衣著）。衣著是和當時的外觀比的，所以外觀改過的人從平常的衣著重新開始。"""
@@ -448,7 +479,7 @@ class Stage:
         spots, away = (tuple(Spot(**s) for s in people) for people in (saved["spots"], saved.get("away", ())))
         # 還沒有衣著的那一版存的場景沒有 outfit、away 與玩家的兩項
         player = saved.get("player_outfit", ""), saved.get("player_look", "")
-        return cls(saved["place"], spots, saved["picture"], saved["portraits"], *player, away)
+        return cls(saved["place"], spots, saved["picture"], saved["portraits"], *player, away, saved.get("style", ""))
 
     @classmethod
     def restore(cls, saved: object) -> "Stage | None":
@@ -468,7 +499,7 @@ class Storyboard:
     last 是劇情還在同一個地方時，上次影片的場景；player 是寫的時候玩家固定的樣子，
     空字串表示那時還沒有。
 
-    每段的開頭圖要多附一張定場圖，有人走動之後改附走動那段的最後一格。
+    看得到全部的人的鏡頭，開頭圖要多附一張定場圖，有人走動之後改附走動那段的最後一格；說話者的中近景不附。
     """
 
     start: Stage
@@ -500,7 +531,7 @@ class Storyboard:
         """定場圖。earlier 表示附上同一個地方之前的圖：房間照它畫，人重畫。"""
         if not earlier:
             return self.opening
-        again = SAME_ROOM.format(number=len(self.opening.people) + 1)
+        again = (SAME_ROOM if self.start.style else SAME_ROOM_BEFORE).format(number=len(self.opening.people) + 1)
         return Scene(self.opening.prompt + again, self.opening.people, True)
 
 
@@ -627,7 +658,8 @@ class Screenwriter:
             view = {"place": draft.english("place"), "camera": draft.english("camera", blank=True)}
             figures = [Figure(spot, person.english("state")) for _, spot, person in read_spots(draft, looks, changed)]
             people = "\n".join(staged(figures)) or "Nobody is in the picture."
-            return Scene(ILLUSTRATION.format(people=people, **view), with_portraits([f.spot for f in figures]))
+            names = with_portraits([f.spot for f in figures])
+            return Scene(ILLUSTRATION.format(style=_style(names), people=people, **view), names)
 
         prompt = IMAGE_PROMPT.format(**_context(card, recent), cast=cast_list(looks), outfits=last_outfits(changed))
         return self._write(IMAGE_SYSTEM, prompt, IMAGE_SCHEMA, check, refused="這段畫面我沒辦法畫", failed="畫面描述沒有寫成功")
@@ -675,13 +707,15 @@ class Screenwriter:
             for shot, speech in zip(drafts, speeches, strict=True):
                 after = _moved(shot, kept, now)
                 player = player_seen(shot.english("player"), card.look(PLAYER), wearing)
-                shots.append(_shot(shot, place, speech, kept, now, after, player))
+                # 有好幾個人時，第一段先讓玩家看到誰在哪裡
+                wide = shot.flag("wide") or (not shots and len(spots) > 1)
+                shots.append(_shot(shot, place, speech, kept, now, after, player, wide))
                 now = after
             same = last if last and draft.flag("same_place") else None
             opening = _frame([Figure(s, RESTING) for s in spots], place, HANDS_FREE)
             present = with_portraits(spots)
             away = tuple(s for s in changed if s.name not in present)
-            start = Stage(place, spots, player_outfit=wearing, player_look=card.look(PLAYER), away=away)
+            start = Stage(place, spots, player_outfit=wearing, player_look=card.look(PLAYER), away=away, style=_style(present))
             return Storyboard(start, replace(start, spots=now), same, opening, tuple(shots), card.look(PLAYER))
 
         said = [f"{s.speaker}：「{' '.join(s.lines)}」" if s else "（沒有人說話）" for s in speeches]
@@ -744,29 +778,49 @@ def _people_count(number: int) -> str:
     return "1 person" if number == 1 else f"{number} people"
 
 
+def _style(names: Sequence[str]) -> str:
+    """names 是附了立繪的人。"""
+    return LIKE_PORTRAITS if names else OWN_STYLE
+
+
 def _frame(figures: Sequence[Figure], place: str, player: str, stage: str = "") -> Scene:
     """stage 是提到場景圖的那一句（有 {number}），圖接在立繪後面；空字串表示不附場景圖。"""
     names, people = with_portraits([f.spot for f in figures]), "\n".join(staged(figures))
     reference = stage.format(number=len(names) + 1) if stage else ""
-    prompt = FRAME.format(reference=reference, player=player, count=_people_count(len(figures)), people=people, place=place)
+    prompt = FRAME.format(style=_style(names), reference=reference, player=player, count=_people_count(len(figures)), people=people, place=place)
     return Scene(prompt, names, bool(stage))
 
 
+def _close(figure: Figure, place: str) -> Scene:
+    """只有 figure 一個人的中近景；他要在角色名單上。"""
+    spot, names = figure.spot, with_portraits([figure.spot])
+    person = f"{spot.drawn(1)}{figure.state}"
+    return Scene(CLOSE.format(style=_style(names), person=person, position=spot.position, place=place, player=HANDS_FREE), names)
+
+
 def _shot(
-    shot: Draft, place: str, speech: Speech | None, kept: list[int], now: Sequence[Spot], after: Sequence[Spot], player: str
+    shot: Draft, place: str, speech: Speech | None, kept: list[int], now: Sequence[Spot], after: Sequence[Spot], player: str, wide: bool
 ) -> Shot:
-    """now、after 是這段開始與結束時每個人的位置；player 是看得到玩家的什麼。"""
+    """now、after 是這段開始與結束時每個人的位置；player 是看得到玩家的什麼。
+
+    wide 是要看到全部的人；沒有人說話或有人走動時也是，下一段才接得下去。其他的只拍說話的人。
+    """
     figures = [Figure(s, state) for s, state in zip(now, shot.sentences("states", kept), strict=True)]
     moving = [f"The person {a.position} moves during this shot and ends up {b.position}." for a, b in zip(now, after, strict=True) if a != b]
-    staying = " ".join([*moving, STAYING.format(who="Everyone else" if moving else "Everyone")])
+    action, reactions = shot.english("action", blank=True), shot.english("reactions", blank=True)
+    speaker = next((f for f in figures if speech and f.spot.name == speech.speaker), None)
+    if speech and not speaker:
+        raise ValueError("說話的人不在畫面裡")
+    if speaker and not wide and not moving:
+        # 畫面裡只有他一個人，不用位置認人
+        frame, seen, player, who = _close(speaker, place), [speaker], HANDS_FREE, ""
+    else:
+        frame, seen, action = _frame(figures, place, player, SAME_STAGE), figures, f"{action}\n{reactions}".strip()
+        who = f" {speaker.spot.position}" if speaker else ""
     said = SILENCE
-    if speech:
-        speaker = next((s for s in now if s.name == speech.speaker), None)
-        if not speaker:
-            raise ValueError("說話的人不在畫面裡")
+    if speaker:
         lines = ", then ".join(f"{p.tone or 'naturally'}: 「{p.text}」" for p in speech.performances)
-        said = SPEECH.format(speaker=f"The person {speaker.position}{speaker.aside()}", lines=lines)
-    motion = MOTION.format(
-        count=_people_count(len(figures)), staying=staying, player=player, action=shot.english("action", blank=True), speech=said
-    )
-    return Shot(_frame(figures, place, player, SAME_STAGE), motion, bool(moving))
+        said = SPEECH.format(speaker=f"The person{who}{speaker.spot.aside()}", lines=lines)
+    staying = " ".join([*moving, STAYING.format(who="Everyone else" if moving else "Everyone")])
+    motion = MOTION.format(count=_people_count(len(seen)), staying=staying, player=player, action=action, speech=said)
+    return Shot(frame, motion, bool(moving))

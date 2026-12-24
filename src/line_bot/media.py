@@ -436,12 +436,17 @@ class Studio:
         log.info("filming %d shots, %d seconds", len(board.shots), seconds)
         files = attempt.portraits(self._looks, board.opening.people)
         portraits = {name: _reference(path) for name, path in files.items()}
-        clips, stage = self._shoot(attempt, board.shots, groups, portraits, self._set_up(attempt, board, files))
+        # 每段都是中近景時用不到定場圖，不花這個錢
+        stage = self._set_up(attempt, board, files) if any(shot.frame.stage for shot in board.shots) else None
+        clips, stage = self._shoot(attempt, board.shots, groups, portraits, stage)
         try:
             film = join([self._voice_over(clip, group) for clip, group in zip(clips, groups, strict=True)])
         except Exception:
             log.exception("join failed")
             raise MediaError("影片拍好了但沒有接起來，再打一次 /video 會直接用拍好的片段") from None
+        if not stage and board.last:
+            # 這次沒有畫場景：記著上次的圖，下一支才認得這個房間。不記立繪，圖裡的人才會重畫
+            return attempt.finish(film, replace(board.end, picture=board.last.picture))
         portraits_used = {name: path.name for name, path in files.items()}
         return attempt.finish(film, replace(board.end, picture=stage.name if stage else "", portraits=portraits_used))
 
@@ -507,9 +512,10 @@ class Studio:
         earlier = self._stage_dir / last.picture if last else None
         if not (earlier and earlier.is_file()):
             earlier = None
-        elif last.portraits == {name: path.name for name, path in portraits.items()} and (last.place, last.spots) == (
+        elif last.portraits == {name: path.name for name, path in portraits.items()} and (last.place, last.spots, last.style) == (
             board.start.place,
             board.start.spots,
+            board.start.style,
         ):
             return earlier
         scene = board.establishing(bool(earlier))
@@ -551,11 +557,11 @@ class Studio:
         return attempt.done.get(["frame", self._service.image_model, scene.prompt, references], draw).decode()
 
     def _shoot(
-        self, attempt: _Attempt, shots: Sequence[Shot], groups: list[list[_Take]], portraits: dict[str, str], stage: Path
+        self, attempt: _Attempt, shots: Sequence[Shot], groups: list[list[_Take]], portraits: dict[str, str], stage: Path | None
     ) -> tuple[list[bytes], Path | None]:
         """把每一段拍好，回傳（每一段，結束時的場景圖；沒有相符的圖時是 None）。有一段失敗時其他段照樣拍完留著，下次只補失敗的。
 
-        幾段可以同時拍；有人走動時，後面的要等那段拍好，從它的最後一格接下去，取不出來時沿用走動之前的圖。
+        stage 是定場圖，沒有一段用得到時是 None。幾段可以同時拍；有人走動時，後面的要等那段拍好，從它的最後一格接下去，取不出來時沿用走動之前的圖。
         """
 
         def one(i: int, stage: str) -> bytes:
@@ -568,7 +574,7 @@ class Studio:
         ends = [i + 1 for i, shot in enumerate(shots) if shot.moves and i + 1 < len(shots)]
         for first, end in pairwise([0, *ends, len(shots)]):
             with ThreadPoolExecutor(SHOTS_AT_ONCE) as pool:
-                jobs = [pool.submit(one, i, _reference(stage)) for i in range(first, end)]
+                jobs = [pool.submit(one, i, _reference(stage) if stage else "") for i in range(first, end)]
             failed += [e for job in jobs if (e := job.exception())]
             clips += [job.result() for job in jobs if not job.exception()]
             if jobs[-1].exception():

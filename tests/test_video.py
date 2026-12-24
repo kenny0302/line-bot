@@ -43,7 +43,7 @@ from media_support import (
 from support import KENNY, make_bot
 from test_session import Numbered, Screen
 
-from line_bot import avatars, dub, media, openrouter
+from line_bot import avatars, dub, media, openrouter, screenplay
 from line_bot import bot as bot_module
 from line_bot.app import build_studio
 from line_bot.bot import NO_STORY, TAIWAN, Kind
@@ -51,7 +51,7 @@ from line_bot.card import PLAYER
 from line_bot.config import Settings
 from line_bot.llm import Message, Refused
 from line_bot.media import Media, MediaError, MediaKind
-from line_bot.screenplay import Stage
+from line_bot.screenplay import FILM_SCHEMA, Stage
 from line_bot.session import ChannelSession
 from line_bot.store import StoryStore
 from line_bot.takes import Takes
@@ -65,7 +65,14 @@ def spot(character, position="in the center", look=""):
     return {"character": character, "position": position, "look": look}
 
 
-SHOT = {"player": "the player's two hands hold a bowl of soup", "action": "She turns around.", "states": ["both hands empty"], "moves": []}
+SHOT = {
+    "player": "the player's two hands hold a bowl of soup",
+    "wide": True,
+    "action": "She turns around.",
+    "reactions": "",
+    "states": ["both hands empty"],
+    "moves": [],
+}
 BOARD = {"plan": "想一想", "place": "a castle hall at night", "same_place": False, "people": [spot(1)], "shots": [SHOT]}
 
 
@@ -190,6 +197,116 @@ def test_every_shot_starts_from_the_same_picture_with_everyone_in_it():
         assert "exactly 2 people" in prompt and "Everyone stays in place, seated or standing" in prompt
 
 
+# 玩家的手沒有作用的鏡頭
+IDLE = PAIR_SHOT | {"wide": False, "reactions": "The person on the right nods."}
+CLOSE_UP = "Medium close-up of exactly 1 person"
+
+
+def filmed(shots, people=TALK_BOARD["people"], card=PAIR, recent=TALK, lines=TALK_SCRIPT):
+    """回傳（每段的開頭圖, 每段的影片提示詞），照送出的順序；不含定場圖。"""
+    service = Service()
+    studio(service, Director(lines, BOARD | {"people": people, "shots": shots})).film(card, recent, Kept(card))
+    frames = [drawing for drawing in images(service) if is_close(drawing) or "is this same scene" in drawing[0]]
+    return frames, [b["prompt"] for s, b in service.requests if s == "videos"]
+
+
+def is_close(shot):
+    return CLOSE_UP in shot[0]
+
+
+def test_speaker_is_filmed_alone_and_up_close():
+    frames, motions = filmed([IDLE, IDLE])
+    [(frame, references)] = filter(is_close, frames)
+    # 久遠在左邊，立繪是她自己的，沒有附定場圖
+    assert references == [url(jpg())] and "This person is the person in reference image 1, look 2" in frame and "arms crossed" in frame
+    # 位置只是背景：放在最前面會照遠處的位置畫成遠景
+    assert "In the room this person is here: on the left. The view has already moved close" in frame
+    assert "Place: a castle hall at night\n" in frame
+    assert "On the left:" not in frame and "On the right" not in frame and "bowl" not in frame and "hands are not visible" in frame
+    [motion] = [m for m in motions if "exactly 1 person" in m]
+    assert "The person (look 2) says in Japanese" in motion and "She turns around." in motion
+    assert "nods" not in motion and "bowl" not in motion and "hands are not visible" in motion
+
+
+def test_first_shot_shows_everyone_and_how_they_react():
+    frames, motions = filmed([IDLE, IDLE])
+    assert sorted(map(is_close, frames)) == [False, True]
+    [motion] = [m for m in motions if "exactly 2 people" in m]
+    assert "She turns around.\nThe person on the right nods." in motion
+
+
+def test_only_person_there_is_up_close_from_the_first_shot():
+    service, kept = Service(), Kept(OWNED)
+    studio(service, Director(SCRIPT, BOARD | {"shots": [SHOT | {"wide": False}]})).film(OWNED, RECENT, kept)
+    # 用不到定場圖，所以沒有畫
+    assert [is_close(f) for f in images(service)] == [True]
+    assert kept.last.picture == "" and [s.position for s in kept.last.spots] == ["in the center"]
+
+
+def test_next_film_draws_the_scene_when_the_last_one_was_all_close_ups():
+    kept = Kept(PAIR)
+    lines = [Message("assistant", "[久遠] 「早。」")]
+    alone = BOARD | {"people": [spot(1, "on the left")], "shots": [SHOT | {"wide": False}]}
+    studio(Service(), Director(script(("おはよう。", 1)), alone)).film(PAIR, lines, kept)
+    drawn, _ = film_next(kept)
+    assert len(drawn) == 3 and len(drawn[0][1]) == 2
+
+
+def test_close_up_wears_what_the_story_says():
+    people = [spot(1, "on the left") | {"outfit": "a red winter coat"}, spot(2, "on the right")]
+    frames, motions = filmed([IDLE, IDLE], people)
+    [(frame, _)] = filter(is_close, frames)
+    assert "right now this person wears a red winter coat" in frame
+    assert any("The person (wearing a red winter coat) says in Japanese" in motion for motion in motions)
+
+
+def test_director_is_asked_what_each_shot_has_to_show():
+    shot = FILM_SCHEMA["properties"]["shots"]["items"]
+    assert shot["properties"]["wide"]["type"] == "boolean" and {"wide", "action", "reactions"} <= set(shot["required"])
+
+
+@pytest.mark.parametrize("second", [{"wide": True}, {"moves": ["on the far left", ""]}], ids=["asked-for", "someone-moves"])
+def test_everyone_is_shown_when_the_shot_needs_them(second):
+    # 兩段一樣的開頭圖只會畫一次，所以表情要不同
+    frames, _ = filmed([IDLE, IDLE | {"states": ["smiling", "smiling"]} | second])
+    assert [is_close(f) for f in frames] == [False, False]
+
+
+def test_shot_without_a_line_is_not_a_close_up():
+    frames, _ = filmed([SHOT | {"wide": False}], [spot(1)], OWNED, [Message("assistant", "[公主] （她點頭。）")], SCRIPT)
+    assert [is_close(f) for f in frames] == [False]
+
+
+def test_close_up_is_not_drawn_again_after_a_failure():
+    kept = Kept(PAIR)
+    with pytest.raises(MediaError, match="1/2 段"):
+        studio(Flaky(broken=2), Director(TALK_SCRIPT, TALK_BOARD | {"shots": [IDLE, IDLE]})).film(PAIR, TALK, kept)
+    service = Service()
+    studio(service, Director()).film(kept.card, TALK, kept)
+    assert service.steps() == ["videos", "videos/j1", "videos/j1/content"]
+
+
+def test_pictures_are_drawn_in_the_style_of_the_portraits():
+    frames, motions = filmed([IDLE, IDLE])
+    assert all("drawing style of the character reference images" in prompt for prompt, _ in frames)
+    assert all("exactly the drawing style of the first frame" in motion for motion in motions)
+
+
+def test_illustration_is_drawn_in_the_style_of_the_portraits():
+    service = Service()
+    studio(service, Director(SCENE)).picture(OWNED, RECENT, Kept(OWNED))
+    assert "drawing style of the character reference images" in images(service)[-1][0]
+
+
+def test_style_does_not_mention_portraits_when_there_are_none():
+    service = Service()
+    scene = PLACE | {"people": [person(0, "behind", "An old man")]}
+    studio(service, Director(scene)).picture(PAIR, TALK, Kept(PAIR))
+    [drawing] = [b for s, b in service.requests if s == "images"]
+    assert drawing["prompt"].startswith("2D Japanese anime illustration")
+    assert "reference image" not in drawing["prompt"] and "input_references" not in drawing
+
+
 MOVE = PAIR_SHOT | {"moves": ["", "on the far left."]}
 
 
@@ -270,6 +387,48 @@ def test_next_film_goes_on_in_the_same_picture(last):
     drawn, prompt = film_next(last)
     assert len(drawn) == 2 and all(references[-1] == picture for _, references in drawn)
     assert f"place: {TALK_BOARD['place']}\n" in prompt and "character 1: on the left\ncharacter 2: on the right\n" in prompt
+
+
+def test_picture_in_the_old_drawing_style_is_drawn_again(last):
+    """畫風還固定的那一版拍的場景沒有 style。"""
+    [picture] = stages()
+    saved = last.last.dump()
+    del saved["style"]
+    last.last = Stage.load(saved)
+    drawn, _ = film_next(last)
+    assert len(drawn) == 3 and drawn[0][1][-1] == picture and "but not its people or its drawing style" in drawn[0][0]
+
+
+def test_room_is_remembered_through_a_film_of_close_ups(last):
+    [picture] = stages()
+    alone = {"people": [spot(2, "on the right")], "shots": [SHOT | {"wide": False}], "same_place": True}
+    between = [*TALK, Message("user", "kenny：嗯"), Message("assistant", "[凜] 「哼。」")]
+    studio(Service(), Director(SCRIPT, TALK_BOARD | alone)).film(last.card, between, last)
+    assert last.last.portraits == {} and [s.position for s in last.last.spots] == ["on the right"]
+    drawn, _ = film_next(last)
+    assert len(drawn) == 3 and drawn[0][1][-1] == picture and "shows the same place earlier" in drawn[0][0]
+
+
+# 畫風還固定的那一版寫的，一個字都不能改
+SAME_ROOM_THEN = (
+    "\nReference image 3 shows the same place earlier. Keep its room, furniture, light, camera and drawing style, "
+    "but not its people: draw only the people described above."
+)
+
+
+def test_half_made_film_from_before_the_new_style_is_not_bought_again(last, monkeypatch):
+    """同一個房間換了位置、拍好一段：定場圖要認得出來，不然會重畫，拍好的那段也重買。"""
+    moved = TALK_BOARD | {"same_place": True, "people": [spot(1, "on the left"), spot(2, "at the door")]}
+    then = Flaky(broken=2)
+    with monkeypatch.context() as before:
+        before.setattr(screenplay, "_style", lambda names: "")
+        with pytest.raises(MediaError, match="1/2 段"):
+            studio(then, Director(NEXT_SCRIPT, moved)).film(last.card, NEXT, last)
+    assert images(then)[0][0].endswith(SAME_ROOM_THEN)
+    # 重畫的話會是另一張圖
+    service = Service(images=drawn(jpg((640, 360), color="blue")))
+    studio(service, Director()).film(last.card, NEXT, last)
+    assert service.steps() == ["videos", "videos/j1", "videos/j1/content"]
 
 
 def test_same_room_is_kept_when_people_sit_elsewhere(last):
