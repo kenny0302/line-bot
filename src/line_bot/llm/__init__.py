@@ -18,6 +18,7 @@ class Refused(Exception):
 # 推理模型寫正文前的思考強度（openai_compat）；off 最快，越高越慢、越耗輸出額度
 THINKING_LEVELS = ("off", "low", "medium", "high")
 DEFAULT_THINKING = "medium"
+PICTURE_TIMEOUT = 60
 
 
 class Provider(Protocol):
@@ -32,12 +33,16 @@ class Provider(Protocol):
         """逐段產生回覆文字。"""
         ...
 
-    def structured(self, system: str, prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
-        """回傳符合 JSON schema 的物件；模型的輸出不是完整的 JSON 時丟 ValueError。"""
+    def structured(self, system: str, prompt: str, schema: dict[str, Any], picture: bytes | None = None) -> dict[str, Any]:
+        """回傳符合 JSON schema 的物件；模型的輸出不是完整的 JSON 時丟 ValueError。picture 是附上的 JPEG，模型要看得懂圖。"""
         ...
 
     def for_background(self, model: str | None) -> "Provider":
         """同一家服務、共用並行額度，給背景的結構化工作用：不推理或用最省的方式。model 為 None 時同主對話。"""
+        ...
+
+    def for_pictures(self, model: str) -> "Provider":
+        """同 for_background，給要看圖的工作用：不改用備用模型，它不一定看得到圖，看不到時會照樣編一份；玩家在等，所以 PICTURE_TIMEOUT 秒就放棄。"""
         ...
 
 

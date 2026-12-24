@@ -16,6 +16,7 @@ from .llm import Provider
 from .media import Studio
 from .memory import LongTermMemory, NullMemory
 from .openrouter import OpenRouter
+from .screenplay import Screenwriter
 from .store import StoryStore
 from .window import ContextWindow
 
@@ -56,6 +57,10 @@ def build_ears(s: Settings) -> OpenRouter | None:
     )
 
 
+def build_eyes(s: Settings, provider: Provider) -> Screenwriter | None:
+    return Screenwriter(provider.for_pictures(s.vision_model)) if s.vision_model else None
+
+
 def create_app(settings: Settings | None = None, bot: Bot | None = None) -> FastAPI:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     s = settings or Settings.from_env()
@@ -91,6 +96,7 @@ def create_app(settings: Settings | None = None, bot: Bot | None = None) -> Fast
             studio=build_studio(s, provider),
             video_daily_limit=s.video_daily_limit,
             ears=build_ears(s),
+            eyes=build_eyes(s, provider),
         )
         chronicler.catch_up()
     @asynccontextmanager

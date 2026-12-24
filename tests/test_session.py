@@ -165,7 +165,7 @@ def png():
 def test_what_can_and_cannot_be_done_while_a_reply_is_written(tmp_path):
     llm = Stuck()
     bot, session = crowded(tmp_path, llm)
-    bot.avatar_dir = tmp_path / "avatars"
+    bot.portrait_dir = tmp_path / "portraits"
     done = []
 
     async def run():
@@ -177,9 +177,9 @@ def test_what_can_and_cannot_be_done_while_a_reply_is_written(tmp_path):
             for text in ("/help", "/whoami", "/cast", "/recap", "/name", "/play", "/switch", "/voice", "/mylook"):
                 await asyncio.wait_for(session.handle(None, text, KENNY), 2)
             # 會改故事的要等
-            change = asyncio.create_task(session.handle(None, Picture("avatar", "公主", 10, picture), KENNY))
+            change = asyncio.create_task(session.handle(None, Picture("portrait", "公主", 10, picture), KENNY))
             await asyncio.sleep(0.05)
-            assert done == ["下載"] and not avatars() and not writing.done()
+            assert done == ["下載"] and not portraits() and not writing.done()
         finally:
             llm.go.set()
         await asyncio.gather(writing, change)
@@ -188,11 +188,11 @@ def test_what_can_and_cannot_be_done_while_a_reply_is_written(tmp_path):
         done.append("下載")
         return png()
 
-    def avatars():
-        return [name for name, file in bot.stories.active("c").card.avatars().items() if file]
+    def portraits():
+        return list(bot.stories.active("c").card.portraits())
 
     asyncio.run(run())
-    assert avatars() == ["公主"]
+    assert portraits() == ["公主"]
 
 
 def test_new_name_signs_only_what_is_said_after_it(tmp_path):

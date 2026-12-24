@@ -1,5 +1,6 @@
 """Claude API。"""
 
+import base64
 import copy
 import json
 from collections.abc import Iterator, Sequence
@@ -7,7 +8,7 @@ from typing import Any
 
 import anthropic
 
-from . import Message, Refused
+from . import PICTURE_TIMEOUT, Message, Refused
 
 DEFAULT_MODEL = "claude-opus-5-5"
 
@@ -52,10 +53,14 @@ class Claude:
             if s.get_final_message().stop_reason == "refusal":
                 raise Refused()
 
-    def structured(self, system: str, prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
+    def structured(self, system: str, prompt: str, schema: dict[str, Any], picture: bytes | None = None) -> dict[str, Any]:
+        content: str | list[dict] = prompt
+        if picture is not None:
+            source = {"type": "base64", "media_type": "image/jpeg", "data": base64.b64encode(picture).decode()}
+            content = [{"type": "image", "source": source}, {"type": "text", "text": prompt}]
         text = self._create(
             system,
-            [{"role": "user", "content": prompt}],
+            [{"role": "user", "content": content}],
             {"format": {"type": "json_schema", "schema": schema}},
         )
         return json.loads(text)
@@ -65,4 +70,9 @@ class Claude:
         other.model = model or self.model
         # 便宜的舊模型不接受 effort，交給各模型的預設值
         other.effort = None
+        return other
+
+    def for_pictures(self, model: str) -> "Claude":
+        other = self.for_background(model)
+        other._client = self._client.with_options(timeout=PICTURE_TIMEOUT)
         return other

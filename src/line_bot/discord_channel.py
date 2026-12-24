@@ -7,7 +7,7 @@ import logging
 import discord
 from discord import app_commands
 
-from .bot import Bot, Command, Picture, Player, Voice, menu
+from .bot import Bot, Command, Picture, Player, Voice, menu, picture_command
 from .media import Media
 from .session import ChannelSession
 from .story import Beat
@@ -105,9 +105,9 @@ class DiscordChannel:
             if not message.content.strip():
                 return
             text = message.content.strip()
-            command, _, name = text.partition(" ")
-            if command.lower() in ("/avatar", "/portrait"):
-                await self.picture(command[1:].lower(), message.channel, name.strip(), message.attachments, message.author)
+            if asked := picture_command(text):
+                command, name = asked
+                await self.picture(command, message.channel, name, message.attachments, message.author)
                 return
             await self.handle(message.channel, text, message.author, message)
 
@@ -115,21 +115,18 @@ class DiscordChannel:
         async def on_message_delete(message: discord.Message):
             await self.session.said_deleted(message.channel, message)
 
-        tree.add_command(self._slash_picture("avatar", "替目前故事的角色換頭像"))
-        tree.add_command(self._slash_picture("portrait", "替目前故事的角色換立繪，/image 與 /video 會照著畫"))
-
         # 斜線指令：對應到同名的文字指令
         for command in menu("discord"):
-            tree.add_command(self._slash(command))
+            tree.add_command(self._slash(command) if command.handler else self._slash_picture(command))
 
-    def _slash_picture(self, command: str, desc: str) -> app_commands.Command:
+    def _slash_picture(self, command: Command) -> app_commands.Command:
         @app_commands.rename(name="角色", image="圖片")
         async def run(interaction: discord.Interaction, name: str, image: discord.Attachment):
             await interaction.response.defer(ephemeral=True, thinking=True)
-            await self.picture(command, interaction.channel, name, [image], interaction.user)
+            await self.picture(command.name, interaction.channel, name, [image], interaction.user)
             await interaction.delete_original_response()
 
-        return app_commands.Command(name=command, description=desc, callback=run)
+        return app_commands.Command(name=command.name, description=command.menu, callback=run)
 
     def _slash(self, command: Command) -> app_commands.Command:
         async def run(interaction: discord.Interaction, value: str = ""):

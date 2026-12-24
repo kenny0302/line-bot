@@ -452,12 +452,40 @@ def test_commands_come_from_one_table(bot):
     me = Player("7", "kenny")
     assert plain(bot.respond("/whoami", "c", player=me).beats) == ["名稱：kenny\nID：7"]
     assert plain(bot.respond("/avatar 公主", "telegram:1").beats) == ["這個指令只在 Discord 有效"]
-    # 選單只放有說明、由 Bot 處理、這個平台可用的指令
-    assert "avatar" not in {c.name for c in menu("discord")} | {c.name for c in menu("telegram")}
+    assert "用法" in plain(bot.respond("/portrait 公主", "telegram:1").beats)[0]
+    # 選單只放有說明、這個平台可用的指令
+    assert "avatar" in {c.name for c in menu("discord")} and "avatar" not in {c.name for c in menu("telegram")}
     assert "whoami" not in {c.name for c in menu("telegram")}
     for c in COMMANDS.values():
         if c.help:
             assert f"/{c.name}" in HELP_TEXT
+
+
+@pytest.mark.parametrize(
+    "text, name, arg",
+    [
+        ("/new 我是騎士\n公主\n\n宰相  兩格", "new", "我是騎士\n公主\n\n宰相  兩格"),
+        ("/new\n我是騎士", "new", "我是騎士"),
+        ("/play\u30002", "play", "2"),
+        ("help", "help", ""),
+        ("說明", "help", ""),
+        ("/help 我", "help", "我"),
+        ("help me", None, ""),
+        ("help\n我快淹死了", None, ""),
+        ("說明\u3000一下", None, ""),
+        ("早安", None, ""),
+        ("", None, ""),
+    ],
+    ids=[
+        "many-lines", "newline", "full-width-space", "bare-help", "bare-chinese", "slash-with-text",
+        "bare-with-text", "bare-then-newline", "bare-then-full-width-space", "story", "empty",
+    ],
+)
+def test_command_is_told_apart_from_the_story(text, name, arg):
+    from line_bot.bot import command_in
+
+    cmd, rest = command_in(text)
+    assert (cmd and cmd.name, rest) == (name, arg)
 
 
 def test_command_names_do_not_clash_with_discord():

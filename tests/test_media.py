@@ -1,8 +1,10 @@
 """/image、/sound 與 /video：把上一段回覆做成圖片、語音或影片。"""
 
 import asyncio
+import io
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -34,7 +36,7 @@ from media_support import (
 )
 from PIL import Image
 from support import CARD, KENNY, fail_on, make_bot
-from test_discord import FakeUser
+from test_discord import FakeInteraction, FakeUser
 from test_discord import make as make_discord
 from test_session import Numbered, Screen
 from test_telegram import KENNY as TELEGRAM_KENNY
@@ -796,6 +798,8 @@ def test_voice_command_lists_and_changes_voices(room):
     assert "已更新" in bot.respond("/voice 公主 3", "c").beats[0].text
     assert bot.stories.active("c").card.voices() == {"公主": VOICES[2].id}
     assert "公主：3" in bot.respond("/voice", "c").beats[0].text
+    assert "已更新" in bot.respond("/voice\u3000公主\u30002", "c").beats[0].text
+    assert "公主：2" in bot.respond("/voice", "c").beats[0].text
     custom = "0123456789abcdef" * 2
     bot.respond(f"/voice 公主 {custom}", "c")
     assert f"公主：{custom}" in bot.respond("/voice", "c").beats[0].text
@@ -810,7 +814,7 @@ def test_uploaded_portrait_replaces_the_written_look(room):
     bot.portrait_dir = FILES.root
     story = bot.stories.active("c")
     bot.stories.update_card(story.id, story.card.with_traits({"公主": {"look": "old", "portrait": "old.jpg"}}))
-    assert bot.set_portrait("c", "公主", jpg((3000, 1500), kind="PNG")) == "已更新「公主」的立繪"
+    assert bot.set_portrait("c", "公主", jpg((3000, 1500), kind="PNG")).startswith("已更新「公主」的立繪\n")
     card = bot.stories.active("c").card
     assert card.looks() == {"公主": ""} and card.portraits()["公主"] != "old.jpg"
     with Image.open(FILES / card.portraits()["公主"]) as im:
@@ -819,6 +823,28 @@ def test_uploaded_portrait_replaces_the_written_look(room):
     assert "無法讀取" in bot.set_portrait("c", "公主", b"x")
     assert "沒有「路人」" in bot.set_portrait("c", "路人", jpg())
     assert bot.stories.active("c").card == card
+
+
+@pytest.mark.parametrize("keep", [avatars.keep_avatar, avatars.keep_portrait])
+def test_photo_stored_sideways_is_turned_upright(tmp_path, keep):
+    # 存成橫的、要順時針轉 90 度才是正的：左半紅色，轉正後在上面
+    photo = Image.new("RGB", (800, 600), "blue")
+    photo.paste("red", (0, 0, 400, 600))
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    buf = io.BytesIO()
+    photo.save(buf, "JPEG", exif=exif)
+    with Image.open(tmp_path / keep(buf.getvalue(), tmp_path)) as im:
+        top, bottom = (im.convert("RGB").getpixel((im.width // 2, y)) for y in (10, im.height - 10))
+        assert im.height >= im.width and top[0] > 200 > 50 > bottom[0]
+
+
+@pytest.mark.parametrize("kind", ["WEBP", "PNG"])
+def test_picture_with_damaged_exif_is_still_accepted(tmp_path, kind):
+    buf = io.BytesIO()
+    Image.new("RGB", (400, 300), "red").save(buf, kind, exif=b"Exif\0\0garbage!")
+    with Image.open(tmp_path / avatars.keep_portrait(buf.getvalue(), tmp_path)) as im:
+        assert im.size == (400, 300)
 
 
 def test_uploading_again_repairs_a_picture_that_was_redrawn(tmp_path):
@@ -857,6 +883,40 @@ def test_discord_portrait_command_takes_an_attached_image(tmp_path):
     asyncio.run(dc.picture("portrait", ch, "公主", [Upload()], FakeUser()))
     assert list(dc.bot.stories.active("discord:42").card.portraits()) == ["公主"]
     assert {o.name for o in dc.tree.get_command("portrait").parameters} == {"name", "image"}
+
+
+@pytest.mark.parametrize("way", ["message", "slash"])
+@pytest.mark.parametrize("command, kept", [("portrait", (["公主"], [])), ("avatar", ([], ["公主"]))])
+def test_discord_picture_commands_change_what_they_name(tmp_path, way, command, kept):
+    dc, ch = make_discord(tmp_path)
+    dc.bot.portrait_dir, dc.bot.avatar_dir = tmp_path / "portraits", tmp_path / "avatars"
+    dc.bot.stories.start("discord:42", CARD)
+
+    class Upload:
+        content_type, size = "image/jpeg", 10
+
+        def is_voice_message(self):
+            return False
+
+        async def read(self):
+            return jpg()
+
+    if way == "slash":
+        asyncio.run(dc.tree.get_command(command).callback(FakeInteraction(ch), "公主", Upload()))
+    else:
+        author = SimpleNamespace(id=7, display_name="kenny", bot=False)
+        said = SimpleNamespace(
+            author=author, webhook_id=None, channel=ch, content=f"/{command} 公主", attachments=[Upload()]
+        )
+        asyncio.run(dc.client.on_message(said))
+    card = dc.bot.stories.active("discord:42").card
+    assert (list(card.portraits()), [n for n, f in card.avatars().items() if f]) == kept
+
+
+def test_discord_picture_usage_names_the_slash_command(tmp_path):
+    dc, ch = make_discord(tmp_path)
+    asyncio.run(dc.picture("portrait", ch, "公主", [], FakeUser()))
+    assert len(ch.log) == 1 and "斜線指令 /portrait" in ch.log[0][3]
 
 
 @pytest.mark.parametrize(

@@ -3,6 +3,7 @@ import logging
 
 import httpx
 import pytest
+from media_support import jpg
 from support import fail_on
 from support import make_bot as build_bot
 
@@ -48,6 +49,9 @@ class FakeAPI:
             self.last_id += 1
             return {"message_id": self.last_id}
         return {}
+
+    async def download(self, file_id):
+        raise AssertionError("不該下載")
 
     @property
     def deleted(self):
@@ -177,12 +181,117 @@ def test_private_topic_uses_thread_id(tmp_path):
     assert ch.bot.stories.active("telegram:42:3") is not None and api.sent[0]["message_thread_id"] == 3
 
 
-def test_avatar_is_not_supported(tmp_path):
+@pytest.mark.parametrize("photo", [{}, {"photo": [{"file_id": "x"}]}], ids=["text", "photo"])
+def test_avatar_is_not_supported(tmp_path, photo):
     ch, api = make(tmp_path)
-    update = message("", photo=[{"file_id": "x"}], caption="/avatar 凜")
+    asyncio.run(ch.on_update(message("/avatar 凜", **photo)))
+    assert [p["text"] for p in api.sent] == ["這個指令只在 Discord 有效"]
+
+
+SIZES = [
+    {"file_id": "small", "width": 90, "height": 120, "file_size": 1_000},
+    {"file_id": "large", "width": 960, "height": 1280, "file_size": 90_000},
+    {"file_id": "middle", "width": 240, "height": 320, "file_size": 9_000},
+]
+
+
+def upload(ch, api, tmp_path, update, data=None):
+    """在開好的故事裡傳 update，回傳（下載了哪些檔案, 有立繪的角色）。"""
+    ch.bot.portrait_dir = tmp_path / "portraits"
+    downloaded = []
+
+    async def download(file_id):
+        downloaded.append(file_id)
+        return jpg() if data is None else data
+
+    api.download = download
+
+    async def run():
+        await ch.handle(PRIVATE, "/play s", KENNY)
+        api.calls.clear()
+        await ch.on_update(update)
+
+    asyncio.run(run())
+    return downloaded, list(ch.bot.stories.active("telegram:42").card.portraits())
+
+
+def captioned(caption, **extra):
+    update = message("", caption=caption, **extra)
     del update["message"]["text"]
-    asyncio.run(ch.on_update(update))
-    assert api.sent[0]["text"] == "這個指令只在 Discord 有效"
+    return update
+
+
+@pytest.mark.parametrize(
+    "update, file_id",
+    [
+        (captioned("/portrait 凜", photo=SIZES), "large"),
+        (captioned("/portrait@StoryBot 凜", photo=SIZES), "large"),
+        (captioned("/Portrait 凜", photo=SIZES), "large"),
+        (captioned("/portrait\n凜", photo=SIZES), "large"),
+        (captioned("/portrait\u3000凜", photo=SIZES), "large"),
+        (captioned("/portrait@StoryBot\n凜", photo=SIZES), "large"),
+        (captioned("/portrait 凜", document={"file_id": "file", "mime_type": "image/png", "file_size": 10}), "file"),
+        (message("/portrait 凜", reply_to_message={"message_id": 9, "photo": SIZES}), "large"),
+        (captioned("/portrait 凜", photo=SIZES[:1], reply_to_message={"message_id": 9, "photo": SIZES}), "small"),
+    ],
+    ids=["photo", "mentioned", "capital", "newline", "full-width-space", "mentioned-newline", "file", "reply-to-photo", "own-photo-first"],
+)
+def test_portrait_takes_the_attached_or_replied_image(tmp_path, update, file_id):
+    ch, api = make(tmp_path)
+    assert upload(ch, api, tmp_path, update) == ([file_id], ["凜"])
+    (told,) = [p["text"] for p in api.sent]
+    assert told.startswith("已更新「凜」的立繪\n") and "真人照片" in told
+
+
+@pytest.mark.parametrize(
+    "update, reason",
+    [
+        (message("/portrait"), "對一張圖片回覆"),
+        (message("/portrait 凜"), "對一張圖片回覆"),
+        (captioned("/portrait 凜", document={"file_id": "x", "mime_type": "application/pdf"}), "對一張圖片回覆"),
+        # 自己附的檔案不能用時要說，不能悄悄改用被回覆的那張
+        (
+            captioned("/portrait 凜", document={"file_id": "x", "mime_type": "application/pdf"}, reply_to_message={"photo": SIZES}),
+            "對一張圖片回覆",
+        ),
+        (captioned("/portrait 凜", video={"file_id": "x"}, reply_to_message={"photo": SIZES}), "對一張圖片回覆"),
+        (captioned("/portrait 凜", photo=[{"file_id": "x", "file_size": 9 * 1024 * 1024}]), "太大"),
+    ],
+    ids=["menu", "no-image", "not-an-image", "not-an-image-in-a-reply", "video-in-a-reply", "too-big"],
+)
+def test_portrait_that_cannot_be_used_is_not_downloaded(tmp_path, update, reason):
+    ch, api = make(tmp_path)
+    assert upload(ch, api, tmp_path, update) == ([], [])
+    assert len(api.sent) == 1 and reason in api.sent[0]["text"]
+
+
+def test_portrait_without_a_reported_size_is_checked_after_download(tmp_path):
+    ch, api = make(tmp_path)
+    data = jpg() + b"\0" * (8 * 1024 * 1024)
+    assert upload(ch, api, tmp_path, captioned("/portrait 凜", photo=[{"file_id": "x"}]), data) == (["x"], [])
+    assert len(api.sent) == 1 and "太大" in api.sent[0]["text"]
+
+
+def test_portrait_in_a_topic_changes_the_story_of_that_topic(tmp_path):
+    ch, api = make(tmp_path)
+    topic = {"chat_type": "supergroup", "chat": -100, "message_thread_id": 5, "is_topic_message": True}
+    asyncio.run(ch.on_update(message("/play s", **topic)))
+    assert upload(ch, api, tmp_path, captioned("/portrait 凜", photo=SIZES, **topic)) == (["large"], [])
+    assert list(ch.bot.stories.active("telegram:-100:5").card.portraits()) == ["凜"]
+    assert [p["message_thread_id"] for p in api.sent] == [5]
+
+
+def test_portrait_from_someone_not_allowed_is_not_downloaded(tmp_path):
+    ch, api = make(tmp_path, allowed_users=frozenset({7}))
+    stranger = {"id": 99, "is_bot": False, "first_name": "x"}
+    assert upload(ch, api, tmp_path, captioned("/portrait 凜", photo=SIZES, user=stranger)) == ([], [])
+    assert len(api.sent) == 1 and "ID：99" in api.sent[0]["text"]
+
+
+def test_other_captions_are_still_part_of_the_story(tmp_path):
+    ch, api = make(tmp_path)
+    assert upload(ch, api, tmp_path, captioned("早安", photo=SIZES)) == ([], [])
+    assert "夜深了" in api.sent[0]["text"]
 
 
 def test_name_reset_does_not_mention_discord(tmp_path):
@@ -212,7 +321,7 @@ def test_commands_are_registered(tmp_path):
     asyncio.run(ch.register_commands())
     (method, params), = api.calls
     names = [c["command"] for c in params["commands"]]
-    assert method == "setMyCommands" and {"play", "new", "continue", "switch", "help"} <= set(names)
+    assert method == "setMyCommands" and {"play", "new", "continue", "switch", "portrait", "help"} <= set(names)
     assert all(1 <= len(c["description"]) <= 256 for c in params["commands"])
 
 

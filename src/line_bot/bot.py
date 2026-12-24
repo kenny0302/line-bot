@@ -30,7 +30,7 @@ from .media import Commission, Media, MediaError, Studio
 from .memory import LongTermMemory
 from .openrouter import ServiceError
 from .reply import ReplyWriter
-from .screenplay import FILM_BEFORE, Stage
+from .screenplay import FILM_BEFORE, NotWritten, Screenwriter, Stage
 from .store import Story, StoryStore
 from .story import CONTINUE, Beat
 from .turn import Cancelled, Turn, Turns
@@ -58,6 +58,7 @@ MAX_VOICE_SECONDS = 120
 MAX_VOICE_BYTES = 5_000_000
 # /avatar、/portrait 附圖的檔案大小上限
 MAX_PICTURE_BYTES = 8 * 1024 * 1024
+PORTRAIT_NOTE = "\n圖會傳給模型的廠商，請不要用真人照片"
 # 語音訊息的 content type → 轉文字服務的格式名稱。Telegram 與 Discord 的語音訊息都是 ogg
 AUDIO_FORMATS = {"audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/x-m4a": "m4a", "audio/wav": "wav", "audio/webm": "webm"}
 
@@ -129,6 +130,11 @@ class Picture:
 Offload = Callable[[Callable[[], Any]], Awaitable[Any]]
 
 
+def platform_of(chat_id: str) -> str:
+    # chat_id 的前綴就是平台：discord:123、telegram:456
+    return chat_id.partition(":")[0]
+
+
 @dataclass(frozen=True)
 class Request:
     """一則指令：發生在哪個故事空間、指令後面的參數、誰說的、串流用的 emit、取消用的 turn。"""
@@ -138,11 +144,6 @@ class Request:
     player: "Player | None" = None
     emit: Callable[[list[Beat]], None] | None = None
     turn: Turn | None = None
-
-    @property
-    def platform(self) -> str:
-        # chat_id 的前綴就是平台：discord:123、telegram:456
-        return self.chat_id.partition(":")[0]
 
 
 @dataclass(frozen=True)
@@ -157,7 +158,7 @@ class Command:
     # 參數可以不填，例如 /play 不帶編號會列出劇本
     arg_optional: bool = False
     aliases: tuple[str, ...] = ()
-    # 只在這些平台有效；None 表示全部。handler 為 None 的由平台自己處理（例如 Discord 的 /avatar 要附圖）
+    # 只在這些平台有效；None 表示全部。handler 為 None 的是要附圖的指令，參數是角色名，由 Bot._picture 處理
     platforms: frozenset[str] | None = None
     # 只是查看、不會改故事的不用等前面的話做完
     views: Callable[[Request], bool] = lambda r: False
@@ -276,6 +277,7 @@ class Bot:
         studio: Studio | None = None,
         video_daily_limit: int = 10,
         ears: Ears | None = None,
+        eyes: Screenwriter | None = None,
     ):
         self.llm = llm
         self.stories = stories
@@ -294,6 +296,8 @@ class Bot:
         self.video_daily_limit = video_daily_limit
         # 把玩家的語音訊息轉成文字；None 表示沒有開啟
         self.ears = ears
+        # 看著玩家傳來的立繪寫下角色的樣子；None 表示沒有開啟，只換圖
+        self.eyes = eyes
         # 同一個故事同時只有一處在改。先後順序由呼叫端排好（TurnQueue），鎖不保證先到先得
         self._locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
         self.turns = Turns()
@@ -338,21 +342,29 @@ class Bot:
         if isinstance(said, Voice):
             return self._voice(said, chat_id, emit, player, turn)
         if isinstance(said, Picture):
-            return self._picture(said, chat_id)
-        head, _, arg = said.partition(" ")
-        cmd = ALIASES.get(head.lower())
+            return self._elsewhere(COMMANDS[said.command], chat_id) or self._picture(said, chat_id)
+        cmd, arg = command_in(said)
         if cmd is None:
             return self._opened(chat_id, turn, lambda: self.chat(said, chat_id, emit, self.player_name(chat_id, player), turn))
-        req = Request(chat_id, arg.strip(), player, emit, turn)
+        if elsewhere := self._elsewhere(cmd, chat_id):
+            return elsewhere
         handler = cmd.handler
-        if handler is None or (cmd.platforms and req.platform not in cmd.platforms):
-            where = "、".join(PLATFORM_NAMES.get(p, p) for p in sorted(cmd.platforms or ()))
-            return Job(lambda: notice(f"這個指令只在 {where} 有效"), waits=False)
+        if handler is None:
+            return self._picture(Picture(cmd.name, arg), chat_id)
+        req = Request(chat_id, arg, player, emit, turn)
         if cmd.at_once and (reply := cmd.at_once(self, req)):
             return Job(lambda: reply, waits=False)
         if cmd.opens:
             return self._opened(chat_id, turn, lambda: handler(self, req))
         return Job(lambda: handler(self, req), waits=not cmd.views(req))
+
+    @staticmethod
+    def _elsewhere(cmd: Command, chat_id: str) -> Job | None:
+        """指令在這個平台無效時，說明它在哪裡有效。"""
+        if cmd.platforms is None or platform_of(chat_id) in cmd.platforms:
+            return None
+        where = "、".join(PLATFORM_NAMES.get(p, p) for p in sorted(cmd.platforms))
+        return Job(lambda: notice(f"這個指令只在 {where} 有效"), waits=False)
 
     def _opened(self, chat_id: str, turn: Turn, run: Callable[[], Reply], **job: Any) -> Job:
         """登記 turn：從這時起能被 /undo 中斷，Job 結束時登記一併取消。"""
@@ -400,10 +412,12 @@ class Bot:
         """排好位置就下載附圖，輪到時才換上，前面的話還在改故事時不會插隊。"""
         fetch, command = picture.fetch, picture.command
         if not picture.name or not fetch:
-            usage = f"用法：傳一張圖片，並在訊息裡打「/{command} 角色名」（或用斜線指令 /{command}）"
+            other = "對一張圖片回覆這句話" if platform_of(chat_id) == "telegram" else f"用斜線指令 /{command}"
+            usage = f"用法：傳一張圖片，並在同一則訊息裡打「/{command} 角色名」（或{other}）"
             return Job(lambda: notice(usage), waits=False)
+        too_big = notice(f"圖片太大，請小於 {MAX_PICTURE_BYTES // 1024 // 1024}MB")
         if (picture.size or 0) > MAX_PICTURE_BYTES:
-            return Job(lambda: notice(f"圖片太大，請小於 {MAX_PICTURE_BYTES // 1024 // 1024}MB"), waits=False)
+            return Job(lambda: too_big, waits=False)
         change = {"avatar": self.set_avatar, "portrait": self.set_portrait}[command]
         image = b""
 
@@ -414,7 +428,7 @@ class Bot:
             except Exception:
                 log.exception("picture download failed")
                 return notice("（圖片下載失敗，請再傳一次）")
-            return None
+            return too_big if len(image) > MAX_PICTURE_BYTES else None
 
         return Job(lambda: notice(change(chat_id, picture.name, image)), prepare=prepare)
 
@@ -487,11 +501,25 @@ class Bot:
 
     def set_avatar(self, chat_id: str, name: str, image: bytes) -> str:
         """替目前故事的角色換頭像（只影響這個故事）。"""
-        return self._set_image(chat_id, name, image, "頭像", self.avatar_dir, lambda card, f: card.with_fields(name, avatar=f), keep_avatar)
+        return self._set_image(chat_id, name, image, "頭像", self.avatar_dir, lambda card, f: (card.with_fields(name, avatar=f), ""), keep_avatar)
 
     def set_portrait(self, chat_id: str, name: str, image: bytes) -> str:
-        """替目前故事的角色換立繪（只影響這個故事）。"""
-        return self._set_image(chat_id, name, image, "立繪", self.portrait_dir, lambda card, f: card.with_portrait(name, f), keep_portrait)
+        """替目前故事的角色換立繪（只影響這個故事），故事裡的外貌也照圖改。"""
+        folder = self.portrait_dir
+
+        def put(card: Card, filename: str) -> tuple[Card, str]:
+            if not self.eyes:
+                back = "，故事裡的外貌回到角色原本的設定" if card.redrawn(name) else ""
+                return card.with_portrait(name, filename), back + PORTRAIT_NOTE
+            assert folder
+            try:
+                seen = self.eyes.seen((folder / filename).read_bytes(), card.appearance(name))
+            except NotWritten as e:
+                return card.with_portrait(name, filename), f"，但故事裡的外貌照角色原本的設定：{e}{PORTRAIT_NOTE}"
+            changed = card.with_portrait(name, filename, seen.look, seen.appearance)
+            return changed, f"，故事裡的外貌也改成：\n{seen.appearance}{PORTRAIT_NOTE}"
+
+        return self._set_image(chat_id, name, image, "立繪", folder, put, keep_portrait)
 
     def _set_image(
         self,
@@ -500,13 +528,16 @@ class Bot:
         image: bytes,
         label: str,
         folder: Path | None,
-        put: Callable[[Card, str], Card],
+        put: Callable[[Card, str], tuple[Card, str]],
         store: Callable[[bytes, Path], str],
     ) -> str:
+        """store 存好圖、回傳檔名；put 把它放進設定，回傳新的設定與接在成功訊息後面的話。"""
         if not folder:
             return f"伺服器沒有設定{label}目錄"
+        note = ""
 
         def change(s: Story) -> Card | str:
+            nonlocal note
             try:
                 filename = store(image, folder)
             except ImageTooLarge:
@@ -515,13 +546,15 @@ class Bot:
                 return f"圖片太小或太細長，短邊至少要 {PORTRAIT_MIN} 像素"
             except Exception:
                 return "無法讀取這張圖片，請改用 PNG、JPG 或 WebP"
-            return put(s.card, filename)
+            card, note = put(s.card, filename)
+            return card
 
-        return self._change_card(chat_id, change, name) or f"已更新「{name}」的{label}"
+        return self._change_card(chat_id, change, name) or f"已更新「{name}」的{label}{note}"
 
     def set_voice(self, chat_id: str, arg: str) -> str:
         """「角色 編號」或「角色 Fish 聲音 ID」；沒有參數時列出目前的聲音。"""
-        name, _, key = (part.strip() for part in arg.rpartition(" "))
+        *names, key = arg.rsplit(None, 1) or [""]
+        name = "".join(names)
         if not name:
             s = self.stories.active(chat_id)
             return f"《{s.title}》的聲音\n{voice_menu(s.card)}" if s else NO_STORY
@@ -901,16 +934,17 @@ COMMANDS: dict[str, Command] = {
         Command(
             "avatar",
             None,
-            help="換角色頭像（僅 Discord）",
+            "替目前故事的角色換頭像",
+            "換角色頭像（僅 Discord）",
             arg="角色名（附圖片）",
             platforms=frozenset({"discord"}),
         ),
         Command(
             "portrait",
             None,
-            help="換角色立繪，/image 與 /video 會照著畫（僅 Discord）",
+            "替目前故事的角色換立繪，/image 與 /video 會照著畫",
+            "換角色立繪，/image 與 /video 會照著畫；圖會傳給模型的廠商，請不要用真人照片",
             arg="角色名（附圖片）",
-            platforms=frozenset({"discord"}),
         ),
         Command(
             "voice",
@@ -953,8 +987,25 @@ def menu(platform: str) -> list[Command]:
     return [
         c
         for c in COMMANDS.values()
-        if c.menu and c.handler and (c.platforms is None or platform in c.platforms)
+        if c.menu and (c.platforms is None or platform in c.platforms)
     ]
+
+
+def command_in(text: str) -> tuple[Command | None, str]:
+    """文字開頭的指令與後面的參數；不是指令時是 None。中間隔的可以是換行或全形空白。
+
+    沒有斜線的別名（help、說明）要單獨一句才算，後面還有字的是故事裡說的話。
+    """
+    head, *rest = text.split(None, 1) or [""]
+    if rest and not head.startswith("/"):
+        return None, ""
+    return ALIASES.get(head.lower()), rest[0].strip() if rest else ""
+
+
+def picture_command(text: str) -> tuple[str, str] | None:
+    """「/portrait 公主」這類要附圖的指令 →（指令, 角色名）；其他文字是 None。"""
+    cmd, name = command_in(text)
+    return (cmd.name, name) if cmd and cmd.handler is None else None
 
 
 HELP_TEXT = (

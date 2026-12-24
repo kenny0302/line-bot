@@ -10,6 +10,11 @@ from .story import NPC_FIELDS, STORY_FIELDS, Beat, parse_script
 type Traits = dict[str, dict[str, str]]
 # 角色不能沒有名字，所以不會和角色撞名
 PLAYER = ""
+# 照圖寫的衣著只是平常穿的，不能蓋過劇情裡換的衣服
+NEW_APPEARANCE = (
+    "現在的外貌（衣著以外一律以這裡為準，上面或之前的劇情寫的不同就是舊的；"
+    "衣著是平常穿的，劇情裡換了衣服就照劇情；這裡沒提到的照上面）"
+)
 
 
 def is_authored(npc: dict) -> bool:
@@ -18,17 +23,26 @@ def is_authored(npc: dict) -> bool:
 
 
 def render_npc(npc: dict, *, full: bool = True) -> str:
-    """full=False 給玩家看：作者角色只顯示簡介，AI 生成角色隱藏秘密。"""
+    """full=False 給玩家看：作者角色只顯示簡介，AI 生成角色隱藏秘密。
+
+    換過立繪、照圖寫了現在的外貌（new_appearance）時：AI 生成的角色直接換掉原本的外貌，兩份並列時故事會寫亂；
+    作者角色的外貌寫在設定全文裡，全文維持原樣，另外註明以哪一份為準。
+    """
+    new = npc.get("new_appearance")
     if is_authored(npc):
         lines = [f"{label}：{npc[k]}" for k, label in (("gender", "性別"), ("intro", "簡介")) if npc.get(k)]
         if full:
             lines.append(f"<角色設定>\n{npc['description']}\n</角色設定>")
             if npc.get("examples"):
                 lines.append("<範例對話>\n" + "\n---\n".join(npc["examples"]) + "\n</範例對話>")
+        elif new:
+            lines.append(f"外貌：{new}")
+        if full and new:
+            lines.append(f"{NEW_APPEARANCE}：{new}")
         return "\n".join(lines)
-    return "\n".join(
-        f"{label}：{npc.get(key, '')}" for key, label in NPC_FIELDS.items() if full or key != "secret"
-    )
+    if new:
+        npc = npc | {"appearance": new}
+    return "\n".join(f"{label}：{npc.get(key, '')}" for key, label in NPC_FIELDS.items() if full or key != "secret")
 
 
 @dataclass(frozen=True)
@@ -96,9 +110,24 @@ class Card:
             return replace(self, user_look=fields["look"])
         return replace(self, cast=tuple({**npc, **fields} if npc["name"] == name else npc for npc in self.cast))
 
-    def with_portrait(self, name: str, filename: str) -> Card:
-        """換上另一張立繪。原本的外觀描述可能和新的圖不同，一併清掉，改以圖為準。"""
-        return self.with_fields(name, portrait=filename, look="")
+    def with_portrait(self, name: str, filename: str, look: str = "", new_appearance: str = "") -> Card:
+        """換上另一張立繪。look 與 new_appearance 是照新的圖寫的外觀（英文）與外貌（給故事用的中文）。
+
+        沒有時都清掉，它們照的是上一張圖：外觀以圖為準，故事裡的外貌回到角色原本的設定。
+        """
+        return self.with_fields(name, portrait=filename, look=look, new_appearance=new_appearance)
+
+    def redrawn(self, name: str) -> bool:
+        """故事裡的外貌是不是照上傳的立繪寫的。"""
+        return bool(self._npc(name).get("new_appearance"))
+
+    def _npc(self, name: str) -> dict:
+        return next(npc for npc in self.cast if npc["name"] == name)
+
+    def appearance(self, name: str) -> str:
+        """AI 生成的角色原本的外貌；作者角色寫在設定全文裡，這裡是空字串。模型不一定照 schema 寫成文字，不是文字時也是空字串。"""
+        written = self._npc(name).get("appearance")
+        return written.strip() if isinstance(written, str) else ""
 
     def voices(self) -> dict[str, str]:
         """角色名 → 朗讀用的聲音 ID；還沒選過的角色不在裡面。"""

@@ -6,12 +6,15 @@ keep_avatar、keep_portrait 用圖片內容取檔名：換一張圖就換一個�
 
 import hashlib
 import io
+import logging
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
+
+log = logging.getLogger(__name__)
 
 SIZE = 256
 # 只解這幾種格式：圖片可能來自陌生人，不讓其他解碼器碰到它
@@ -37,6 +40,11 @@ def _open(src: Path | bytes) -> Image.Image:
         # open 只讀檔頭，要在 convert 解出全部像素之前檢查
         if im.width * im.height > MAX_PIXELS:
             raise ImageTooLarge(f"{im.width}×{im.height} 超過 {MAX_PIXELS} 像素")
+        # 手機拍的照片常常橫著存，靠 EXIF 記下要轉的方向。EXIF 壞掉時照原樣用，圖本身還是好的
+        try:
+            im = ImageOps.exif_transpose(im)
+        except Exception:
+            log.warning("picture EXIF unreadable", exc_info=True)
         return im.convert("RGBA")
 
 

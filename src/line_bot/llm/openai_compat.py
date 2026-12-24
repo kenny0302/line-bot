@@ -1,5 +1,6 @@
 """OpenAI 相容 API（ArliAI、OpenRouter、NovelAI、vLLM…）。"""
 
+import base64
 import json
 import logging
 import threading
@@ -10,7 +11,7 @@ from typing import Any
 
 import openai
 
-from . import DEFAULT_THINKING, THINKING_LEVELS, Message, Refused
+from . import DEFAULT_THINKING, PICTURE_TIMEOUT, THINKING_LEVELS, Message, Refused
 
 log = logging.getLogger(__name__)
 
@@ -158,11 +159,12 @@ class OpenAICompat:
         thinking: str = DEFAULT_THINKING,
         limiter: Limiter | None = None,
         fallback: str | None = None,
+        timeout: float = 600,
     ):
         if thinking not in THINKING_LEVELS:
             raise ValueError(f"thinking 必須是 {' / '.join(THINKING_LEVELS)}，收到 {thinking!r}")
         # 不用 SDK 自動重試：逾時重送時原請求仍在服務端排隊，會變成兩個並行請求
-        self._client = openai.OpenAI(base_url=base_url, api_key=api_key, timeout=600, max_retries=0)
+        self._client = openai.OpenAI(base_url=base_url, api_key=api_key, timeout=timeout, max_retries=0)
         self._base_url, self._api_key, self._max_context = base_url, api_key, max_context
         self.model = model
         # 含推理的額度
@@ -225,21 +227,32 @@ class OpenAICompat:
             choices = (chunk.choices[0] for chunk in chunks if chunk.choices)
             yield from self._reply((c.delta.content, c.finish_reason) for c in choices)
 
-    def structured(self, system: str, prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
-        messages = [{"role": "user", "content": prompt}]
+    def structured(self, system: str, prompt: str, schema: dict[str, Any], picture: bytes | None = None) -> dict[str, Any]:
+        def asking(text: str) -> list[dict]:
+            if picture is None:
+                return [{"role": "user", "content": text}]
+            url = f"data:image/jpeg;base64,{base64.b64encode(picture).decode()}"
+            return [{"role": "user", "content": [{"type": "text", "text": text}, {"type": "image_url", "image_url": {"url": url}}]}]
+
         try:
             text = self._create(
                 system,
-                messages,
+                asking(prompt),
                 response_format={"type": "json_schema", "json_schema": {"name": "result", "schema": schema}},
             )
         except openai.BadRequestError:
             # 不支援 json_schema 的服務：改在提示詞要求 JSON
             hint = f"\n\n只輸出一個符合此 JSON Schema 的 JSON 物件，不要任何其他文字：\n{json.dumps(schema, ensure_ascii=False)}"
-            text = self._create(system, [{"role": "user", "content": prompt + hint}])
+            text = self._create(system, asking(prompt + hint))
         return extract_json(text)
 
     def for_background(self, model: str | None) -> "OpenAICompat":
+        return self._helper(model, fallback=self._fallback)
+
+    def for_pictures(self, model: str) -> "OpenAICompat":
+        return self._helper(model, timeout=PICTURE_TIMEOUT)
+
+    def _helper(self, model: str | None, **options: Any) -> "OpenAICompat":
         # 背景只要結構化的結果；開著推理只會變慢、佔掉輸出額度
         return OpenAICompat(
             self._base_url,
@@ -250,5 +263,5 @@ class OpenAICompat:
             max_tokens=BODY_TOKENS * (1 if self._max_context and self._max_context < ROOMY else 3),
             thinking="off",
             limiter=self.limiter,
-            fallback=self._fallback,
+            **options,
         )

@@ -23,6 +23,7 @@ from .figures import (
 )
 from .llm import Message, Provider, Refused
 from .story import object_schema, transcript
+from .zh import to_traditional
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +32,11 @@ BEFORE = 4
 FILM_BEFORE = 10
 # 免費模型偶爾過載或寫壞；重寫不用錢
 ATTEMPTS = 2
+# 外貌每一輪都會放進故事的提示詞，不讓它變成一大段；要求的是 150 字以內
+LONGEST_APPEARANCE = 300
+# 模型偶爾把別的欄位填進來，例如 found=true
+SHORTEST_LOOK, LONGEST_LOOK = 3, 80
+SHORTEST_APPEARANCE = 4
 # 分鏡比較長，也較常寫壞
 FILM_ATTEMPTS = 3
 
@@ -92,6 +98,38 @@ LOOK_PROMPT = """替「要寫的角色」逐一寫下固定的外觀。之後每
 <要寫的角色>
 {names}
 </要寫的角色>"""
+
+SEEN_SCHEMA = object_schema(
+    {"look": "外觀，英文", "appearance": "外貌，繁體中文"},
+    {"found": {"type": "boolean", "description": "圖裡看得出一個可以當成角色的人物"}},
+)
+
+# 不附上角色的設定：附了之後，模型有時會把原本的髮色或秘密一起寫進來
+SEEN_PROMPT = """附上的圖是一個故事角色的立繪。照圖寫下這個角色固定的樣子，之後的故事、圖片與影片都以此為準。
+- found：圖裡有一個可以當成角色的人物（動物或怪物也算）就填 true；只有風景、物品或文字時填 false，其他欄填空字串。有好幾個人時寫最主要的那一個。
+- look：一個英文名詞片語，40 個單字以內，依序寫：性別、髮色與髮型、眼睛顏色、衣著與顏色、明顯的特徵。
+  例如 a woman with a short black bob, dark brown eyes, wearing a white shirt and a deep blue work apron。
+- appearance：同樣的內容用繁體中文寫，150 字以內，給寫小說的人看。
+- 只寫圖上看得到的外觀，不猜年齡與身高；不寫表情、動作、背景或手上的東西。衣著要適合所有年齡觀看。"""
+
+KEPT_SYSTEM = "你從文字裡摘錄資料，只照抄，不改寫。"
+
+KEPT_SCHEMA = object_schema(
+    {}, {"kept": {"type": "array", "items": {"type": "string"}, "description": "逐字照抄的片段；沒有寫就給空清單"}}
+)
+
+KEPT_PROMPT = """從下面這段角色外貌裡，摘錄寫到角色本人年齡與身高的片段。
+- 每個片段都要和原文一字不差，而且越短越好，只留年齡或身高本身。
+- 年齡包括「外表十六歲」「實際三百歲」「二十出頭」「中年」「高中生」這些說法；身高包括「高挑」「嬌小」。
+- 頭髮、眼睛、衣著，以及物品的尺寸都不要抄。例如「十五、六歲的銀髮少女，身高 150 公分，背著 120 公分的大劍」是「十五、六歲」與「身高 150 公分」兩段。
+- 都沒有寫就給空清單。
+
+<外貌>
+{appearance}
+</外貌>"""
+# 抄到這些就是把舊的樣子也留下來了；單看「穿」「眼」不行，「穿越前三十歲」「一眼看去約三十歲」是對的
+_OLD_LOOK = re.compile(r"[長短金銀黑白紅棕褐灰藍綠紫粉頭捲直]髮|馬尾|辮|鬍|眼睛|瞳|眸|[身著]穿|穿[著戴]|戴著")
+_AGE_OR_HEIGHT = re.compile(r"[\d一二三四五六七八九十百]|歲|公分")
 
 
 _PEOPLE = {
@@ -475,6 +513,19 @@ class Speech:
     performances: tuple[Performance, ...]
 
 
+@dataclass(frozen=True)
+class Seen:
+    """照立繪寫下的樣子：look 給圖片與影片（英文），appearance 給故事（中文）。"""
+
+    look: str
+    appearance: str
+
+
+def _one_line(text: str) -> str:
+    """換行會讓它看起來像設定的另一欄，改成標點。"""
+    return re.sub(r"([，。、；：！？]?)[^\S\n]*\n\s*", lambda m: m[1] or "，", to_traditional(text))
+
+
 class Screenwriter:
     """recent 是最近的對話，最後一則是要做成圖片、語音或影片的回覆。
 
@@ -484,11 +535,11 @@ class Screenwriter:
     def __init__(self, llm: Provider):
         self._llm = llm
 
-    def _write[T](self, system: str, prompt: str, schema: dict, check: Callable[[Draft], T], *, refused: str, failed: str, attempts: int = ATTEMPTS) -> T:
-        """寫到 check 通過為止；check 在稿子不能用時丟 ValueError。"""
+    def _write[T](self, system: str, prompt: str, schema: dict, check: Callable[[Draft], T], *, refused: str, failed: str, attempts: int = ATTEMPTS, **attached: bytes) -> T:
+        """寫到 check 通過為止；check 在稿子不能用時丟 ValueError。attached 是附給模型的圖（picture）。"""
         for _ in range(attempts):
             try:
-                return check(Draft(self._llm.structured(system, prompt, schema)))
+                return check(Draft(self._llm.structured(system, prompt, schema, **attached)))
             except Refused:
                 raise NotWritten(refused) from None
             except Exception:
@@ -508,6 +559,51 @@ class Screenwriter:
         failed = "角色的外觀沒有寫成功"
         prompt = LOOK_PROMPT.format(card=card.render(), names=_numbered(names))
         return self._write(LOOK_SYSTEM, prompt, LOOK_SCHEMA, check, refused=failed, failed=failed)
+
+    def seen(self, picture: bytes, before: str = "") -> Seen:
+        """看著立繪（JPEG）寫下角色的樣子。模型要看得懂圖。before 是會被取代的外貌：裡面的年齡與身高留在新的外貌開頭。"""
+
+        def check(draft: Draft) -> Seen | None:
+            if draft.value("found") is False:
+                return None
+            appearance = _one_line(draft.raw("appearance"))
+            if len(_HAN.findall(appearance)) < SHORTEST_APPEARANCE or len(appearance) > LONGEST_APPEARANCE:
+                raise ValueError(f"外貌太短、太長或不是中文：{appearance:.200}")
+            look = draft.phrase("look")
+            if not SHORTEST_LOOK <= len(look.split()) <= LONGEST_LOOK:
+                raise ValueError(f"外觀太短或太長：{look:.200}")
+            return Seen(look, appearance)
+
+        seen = self._write(
+            LOOK_SYSTEM, SEEN_PROMPT, SEEN_SCHEMA, check, refused="模型不願意描述這張圖，可以換一張試試", failed="沒有看懂這張圖", picture=picture
+        )
+        if not seen:
+            raise NotWritten("圖裡看不出角色的樣子，可以換一張試試")
+        kept = self._age_and_height(before) if before else ""
+        return replace(seen, appearance=f"{kept}。{seen.appearance}") if kept else seen
+
+    def _age_and_height(self, appearance: str) -> str:
+        """外貌裡圖上看不出來的年齡與身高；沒有寫是空字串。"""
+
+        def check(draft: Draft) -> str:
+            made = draft.value("kept")
+            if not isinstance(made, list) or not all(isinstance(piece, str) for piece in made):
+                raise ValueError(f"不是文字的清單：{made!r:.200}")
+            pieces = []
+            for piece in (piece.strip(" \n，。、；") for piece in made):
+                if piece not in appearance:
+                    if _AGE_OR_HEIGHT.search(piece):
+                        raise ValueError(f"原文沒有寫：{piece:.200}")
+                    # 沒有可以抄的時候，模型有時會寫「無」
+                    continue
+                if found := _OLD_LOOK.search(piece):
+                    raise ValueError(f"抄到了圖上看得到的「{found.group()}」：{piece:.200}")
+                if piece:
+                    pieces.append(piece)
+            return _one_line("，".join(pieces))
+
+        failed = "原本的年齡與身高沒有整理成功"
+        return self._write(KEPT_SYSTEM, KEPT_PROMPT.format(appearance=appearance), KEPT_SCHEMA, check, refused=failed, failed=failed)
 
     def player_look(self, card: Card, wish: str = "") -> str:
         """替玩家寫一句固定的英文：影片裡看得到的手、袖子與配件。wish 是玩家自己想要的樣子。"""

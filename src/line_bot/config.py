@@ -60,6 +60,7 @@ class Settings:
     sound_model: str | None = None
     sound_voice: str | None = None
     transcribe_model: str | None = None
+    vision_model: str | None = None
     video_model: str | None = None
     video_daily_limit: int = 10
     discord_token: str | None = None
@@ -98,6 +99,7 @@ class Settings:
             sound_model=sound_model,
             sound_voice=_env("SOUND_VOICE"),
             transcribe_model=transcribe_model,
+            vision_model=_env("VISION_MODEL"),
             discord_token=discord_token,
             telegram_token=telegram_token,
             telegram_allowed_users=allowed,

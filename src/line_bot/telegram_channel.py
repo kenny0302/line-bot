@@ -11,7 +11,7 @@ from functools import partial
 
 import httpx
 
-from .bot import Bot, Player, Voice, menu
+from .bot import Bot, Picture, Player, Voice, menu, picture_command
 from .media import Media, MediaKind
 from .session import ChannelSession
 from .story import Beat
@@ -109,6 +109,14 @@ class Target:
 def display_name(user: dict) -> str:
     full = " ".join(filter(None, (user.get("first_name"), user.get("last_name"))))
     return full or user.get("username") or str(user.get("id", ""))
+
+
+def attached_image(msg: dict) -> dict | None:
+    """訊息附的圖：照片取最大的尺寸，或以檔案傳送的圖片。"""
+    if photo := msg.get("photo"):
+        return max(photo, key=lambda size: size.get("width", 0) * size.get("height", 0))
+    document = msg.get("document") or {}
+    return document if (document.get("mime_type") or "").startswith("image/") else None
 
 
 def render(beat: Beat) -> list[dict]:
@@ -239,18 +247,25 @@ class TelegramChannel:
             await self.hear(target, voice, user, msg.get("message_id"))
             return
         text = self._own_command(text)
-        if text is not None:
-            await self.handle(target, text, user, msg.get("message_id"))
+        if text is None:
+            return
+        if asked := picture_command(text):
+            # 從指令選單點選時沒辦法附圖，所以也可以對一張圖回覆指令
+            # 有說明文字就是自己附了檔案：不能用時要說，不改用被回覆的那張
+            image = attached_image(msg if msg.get("caption") else msg.get("reply_to_message") or {})
+            await self.picture(target, *asked, image, user)
+            return
+        await self.handle(target, text, user, msg.get("message_id"))
 
     def _own_command(self, text: str) -> str | None:
         """群組裡指令會寫成 /play@botname：去掉自己的名字；指給別的 bot 的回傳 None。"""
         if not text.startswith("/"):
             return text
-        head, sep, rest = text.partition(" ")
+        head = text.split(None, 1)[0]
         cmd, at, name = head.partition("@")
         if at and name.lower() != self.username:
             return None
-        return f"{cmd}{sep}{rest}"
+        return cmd + text[len(head) :]
 
     async def handle(self, target: Target, text: str, user: dict, said: int | None = None) -> None:
         await self.session.handle(target, text, Player(str(user["id"]), display_name(user)), said)
@@ -258,6 +273,12 @@ class TelegramChannel:
     async def hear(self, target: Target, voice: dict, user: dict, said: int | None = None) -> None:
         note = Voice(voice.get("duration"), voice.get("file_size"), voice.get("mime_type"), partial(self.api.download, voice["file_id"]))
         await self.session.handle(target, note, Player(str(user["id"]), display_name(user)), said)
+
+    async def picture(self, target: Target, command: str, name: str, image: dict | None, user: dict) -> None:
+        """/portrait：把附的圖設成角色的立繪。"""
+        fetch = partial(self.api.download, image["file_id"]) if image else None
+        picture = Picture(command, name, (image or {}).get("file_size"), fetch)
+        await self.session.handle(target, picture, Player(str(user["id"]), display_name(user)))
 
     # --- Platform：給 ChannelSession 用 ---
 
