@@ -1,6 +1,7 @@
 """環境變數的讀法。"""
 
 import re
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -36,3 +37,17 @@ def test_blank_setting_means_not_set(monkeypatch, name, blank):
 def test_port_can_be_set(monkeypatch):
     monkeypatch.setenv("PORT", "9000")
     assert served_on(monkeypatch) == 9000
+
+
+def test_both_env_templates_describe_the_same_settings():
+    root = Path(__file__).resolve().parent.parent
+
+    def settings(name):
+        """設定的名字 → 它的說明（上面一行）。"""
+        lines = (root / name).read_text(encoding="utf-8").splitlines()
+        return {m[1]: above for above, line in pairwise(["", *lines]) if (m := re.match(r"#? ?([A-Z_]+)=", line))}
+
+    local, server = settings(".env.example"), settings("deploy/env.template")
+    # 目錄由 docker-compose 決定；網域只有伺服器要
+    assert local.keys() - {"CONTENT_DIR", "DATA_DIR"} == server.keys() - {"DOMAIN"}
+    assert local["SOUND_VOICE"] == server["SOUND_VOICE"]
