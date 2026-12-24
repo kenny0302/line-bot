@@ -55,3 +55,24 @@ def no_real_waiting():
     yield
     if _waits:
         pytest.fail("\n".join(_waits))
+
+
+@pytest.fixture
+def media_files(tmp_path):
+    """每個測試自己的立繪、場景圖與影片目錄；p.jpg 是畫好的立繪。"""
+    # test_scripts 只複製這個檔案去跑，所以用到時才 import
+    from media_support import FILES, jpg
+
+    FILES.root = tmp_path / "media"
+    FILES.root.mkdir()
+    (FILES / "p.jpg").write_bytes(jpg())
+    return FILES
+
+
+@pytest.fixture
+def env(monkeypatch):
+    """只設了平台、沒有開啟媒體功能的環境變數。"""
+    for name in ("IMAGE_MODEL", "SOUND_MODEL", "SOUND_VOICE", "LLM_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+    return monkeypatch

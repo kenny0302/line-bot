@@ -21,7 +21,7 @@ from typing import Protocol
 import httpx
 
 from . import story as st
-from .appearance import Appearances
+from .appearance import Appearances, Keeper
 from .avatars import portrait_jpg
 from .card import Card, Traits
 from .dub import GAP, dub, join, last_frame, speech_seconds, split_text
@@ -40,6 +40,7 @@ from .screenplay import (
 )
 from .takes import Takes
 from .turn import Cancelled
+from .voices import NARRATOR_VOICE, VOICES, cast_voices
 
 log = logging.getLogger(__name__)
 
@@ -57,25 +58,6 @@ FILM_SECONDS = 150
 SHOTS_AT_ONCE = 3
 
 
-@dataclass(frozen=True)
-class Voice:
-    id: str
-    gender: str
-    description: str
-
-
-# 角色的日文聲音（Fish Audio 聲音庫的 ID）。女聲是使用者挑的，男聲是 Fish 官方的
-VOICES = (
-    Voice("5161d41404314212af1254556477c17d", "女", "年輕，親切、溫柔有禮"),
-    Voice("46745543e52548238593a3962be77e3a", "女", "年輕，俐落、語速快"),
-    Voice("63bc41e652214372b15d9416a30a60b4", "女", "年輕，明亮、熱情有活力"),
-    Voice("297a6fd278df47c3b9da9bfdf55ac89a", "男", "年輕而沉穩，放鬆"),
-    Voice("c496c7d0e93640a59a0befd78b47f39e", "男", "少年氣，熱血、堅定"),
-    Voice("59a78821a8924989b70d2a63d588e8eb", "男", "年輕，冷靜、清楚"),
-    Voice("d738c70d206149e69f8e3b6fc8af9d96", "男", "中年，溫暖、親切"),
-)
-# 旁白：しおり，Fish 官方的日文女聲，適合朗讀故事。不放進 VOICES，角色才不會和旁白同聲
-NARRATOR_VOICE = "5da7f24e9e274f91b2b677669c818ce9"
 MAX_TONE = 80
 
 
@@ -100,7 +82,7 @@ class MediaError(Exception):
     """沒有做出來；訊息是給玩家看的說明。"""
 
 
-class Commission(Protocol):
+class Commission(Keeper, Protocol):
     """一次指令的委託人，替 Studio 連到故事、玩家與每日額度。"""
 
     def keep(self, traits: Traits) -> Card:
@@ -109,8 +91,8 @@ class Commission(Protocol):
     def check(self) -> None:
         """玩家已經收回指令或那段回覆時丟 Cancelled；每次要花錢之前都會問。"""
 
-    def stage(self) -> Stage | None:
-        """這段回覆之前，故事上次拍片的場景。"""
+    def stage(self, *, filmed: bool = False) -> Stage | None:
+        """這段回覆之前，故事上次拍片的場景；filmed 時，這段回覆自己拍成的影片也算。"""
 
     def keep_stage(self, stage: Stage) -> None:
         """記住拍完這段回覆之後的場景，之後的影片從這裡接下去。"""
@@ -145,17 +127,6 @@ class Line:
 
 
 _sleep = time.sleep
-
-
-def find_voice(key: str) -> str | None:
-    """VOICES 的編號或 Fish Audio 的聲音 ID → 聲音 ID；都不是時回傳 None。"""
-    if re.fullmatch(r"[0-9a-f]{32}", key):
-        return key
-    return VOICES[int(key) - 1].id if re.fullmatch(r"[1-9]", key) and int(key) <= len(VOICES) else None
-
-
-def _voice_list() -> list[str]:
-    return [f"{v.gender}，{v.description}" for v in VOICES]
 
 
 def _spoken(text: str, *, sentence: bool = False) -> str:
@@ -291,10 +262,34 @@ class _Attempt:
         if self._claimed and not self._paid:
             self.commission.release()
 
-    def uses(self, traits: Traits) -> None:
-        """記下影片用了誰的聲音、外觀或立繪。"""
+    def _use(self, traits: Traits) -> None:
         for name, fields in traits.items():
             self._used[name].update(fields)
+
+    # 影片要用的聲音、立繪、分鏡都從這三個方法拿，拿到的同時就記下用了什麼
+
+    def voice(self, name: str) -> str:
+        voice = self.card.voices()[name]
+        self._use({name: {"voice": voice}})
+        return voice
+
+    def portraits(self, looks: Appearances, people: Sequence[str]) -> dict[str, Path]:
+        files = looks.portraits(self.card, people, self)
+        self._use({name: {"portrait": path.name} for name, path in files.items()})
+        return files
+
+    def storyboard(self, speeches: Sequence[Speech | None], write: Callable[[], Storyboard]) -> Storyboard:
+        """做過就拿做好的分鏡。它照抄了入鏡的人與玩家的外觀，那些改了才重寫；沒有入鏡的人改了不用。"""
+
+        def load(saved: dict) -> Storyboard:
+            board = Storyboard.load(saved)
+            if not self.card.same(board.looks()):
+                raise ValueError("分鏡裡的人換了樣子")
+            return board
+
+        board = self.done.value(["board", [s and asdict(s) for s in speeches]], write, load)
+        self._use(board.looks())
+        return board
 
     def finish(self, film: bytes, stage: Stage) -> bytes:
         self.done.put("stage", json.dumps(stage.dump()).encode())
@@ -359,7 +354,7 @@ class Studio:
             raise MediaError("這個 bot 沒有開啟圖片功能（IMAGE_MODEL 沒有設定）")
         with _making(MediaKind.IMAGE):
             card = self._looks.settle(card, commission)
-            scene = self._writer.scene(card, recent)
+            scene = self._writer.scene(card, recent, commission.stage(filmed=True))
             portraits = self._looks.portraits(card, scene.people, commission)
             commission.check()
             faces = {name: _reference(path) for name, path in portraits.items()}
@@ -375,11 +370,11 @@ class Studio:
         except NotWritten as e:
             raise MediaError(str(e)) from None
 
-    def _paint(self, path: Path, commission: Commission, prompt: str, references: Sequence[str], aspect_ratio: str) -> None:
+    def _paint(self, path: Path, keeper: Keeper, prompt: str, references: Sequence[str], aspect_ratio: str) -> None:
         """畫一張之後會一直拿來參考的圖，存成 path；已經有了就不畫。"""
         with self._drawing[path]:
             if not path.is_file():
-                commission.check()
+                keeper.check()
                 portrait_jpg(self._service.draw(prompt, references, aspect_ratio).data, path)
 
     def reading(self, card: Card, recent: Sequence[Message], commission: Commission) -> Media:
@@ -391,13 +386,14 @@ class Studio:
             raise MediaError("這段回覆沒有可以唸的內容")
         with _making(MediaKind.SOUND):
             script = list(zip(lines, self._direct(card, recent, lines), strict=True))
-            voices = self._cast(card, [(line.speaker, p.voice) for line, p in script if line.speaker], commission)
+            picks = [(line.speaker, p.voice) for line, p in script if line.speaker]
+            voices = cast_voices(card, picks, self._narrator_voice, commission.keep)
             turns = [self._turn(p, voices[line.speaker] if line.speaker else self._narrator_voice) for line, p in script]
             commission.check()
             return Media(MediaKind.SOUND, self._service.speak(turns), "scene.mp3")
 
     def _direct(self, card: Card, recent: Sequence[Message], said: Sequence[Line]) -> list[Performance]:
-        return self._writer.performances(card, recent, [(line.speaker or st.NARRATOR, line.text) for line in said], _voice_list())
+        return self._writer.performances(card, recent, [(line.speaker or st.NARRATOR, line.text) for line in said], [str(v) for v in VOICES])
 
     @staticmethod
     def _turn(p: Performance, voice: str) -> dict[str, str]:
@@ -431,15 +427,14 @@ class Studio:
 
     def _produce(self, attempt: _Attempt, recent: Sequence[Message]) -> bytes:
         # 外觀、配音與分鏡是免費的：都能用了才開始花錢
-        self._looks.settle(attempt.card, attempt)
+        self._looks.settle(attempt.card, attempt)  # 補好的設定留在 attempt.card
         groups = _group(self._rehearse(attempt, recent)) or [[]]
         seconds = sum(map(_duration, groups))
         if seconds > FILM_SECONDS:
             raise MediaError(f"這段的對白太多，拍起來約 {seconds} 秒，超過上限 {FILM_SECONDS} 秒")
         board = self._storyboard(attempt, recent, groups)
         log.info("filming %d shots, %d seconds", len(board.shots), seconds)
-        files = self._looks.portraits(attempt.card, board.opening.people, attempt)
-        attempt.uses({name: {"portrait": path.name} for name, path in files.items()})
+        files = attempt.portraits(self._looks, board.opening.people)
         portraits = {name: _reference(path) for name, path in files.items()}
         clips, stage = self._shoot(attempt, board.shots, groups, portraits, self._set_up(attempt, board, files))
         try:
@@ -465,11 +460,11 @@ class Studio:
             lambda: self._direct(attempt.card, recent, said),
             lambda saved: [Performance(**p) for p in saved],
         )
-        voices = self._cast(attempt.card, [(line.speaker, p.voice) for line, p in zip(said, performed, strict=True)], attempt)
+        picks = [(line.speaker, p.voice) for line, p in zip(said, performed, strict=True)]
+        cast_voices(attempt.card, picks, self._narrator_voice, attempt.keep)
         takes = []
         for line, p in zip(said, performed, strict=True):
-            attempt.uses({line.speaker: {"voice": voices[line.speaker]}})
-            turn = self._turn(p, voices[line.speaker])
+            turn = self._turn(p, attempt.voice(line.speaker))
             audio = attempt.done.get(["speech", self._service.sound_model, turn], lambda turn=turn: self._record(attempt, turn))
             takes.append(_Take(line, p, audio, speech_seconds(audio)))
         return takes
@@ -504,16 +499,7 @@ class Studio:
             card = self._looks.settle(attempt.card, attempt, player=True)
             return self._writer.storyboard(card, recent, speeches, attempt.commission.stage())
 
-        def load(saved: dict) -> Storyboard:
-            board = Storyboard.load(saved)
-            # 分鏡裡照抄了入鏡的人與玩家的外觀；沒有入鏡的人改了不用重拍
-            if not attempt.card.same(board.looks()):
-                raise ValueError("分鏡裡的人換了樣子")
-            return board
-
-        board = attempt.done.value(["board", [s and asdict(s) for s in speeches]], write, load)
-        attempt.uses(board.looks())
-        return board
+        return attempt.storyboard(speeches, write)
 
     def _set_up(self, attempt: _Attempt, board: Storyboard, portraits: dict[str, Path]) -> Path:
         """定場圖：全部的人都在自己的位置上，每段的開頭圖都照它改。場景和上次完全相同時用上次那張。"""
@@ -627,22 +613,3 @@ class Studio:
             # 影片的錢已經花了：留著影片模型自己配的聲音
             log.exception("dub failed")
             return clip
-
-    def _cast(self, card: Card, picks: list[tuple[str, int]], commission: Commission) -> dict[str, str]:
-        """替還沒有聲音的角色定下聲音，回傳每個角色的聲音；picks 是每句的（角色、模型選的編號），以第一句為準。"""
-        taken = set(card.voices().values())
-        casting: dict[str, str] = {}
-        for name, number in picks:
-            if name not in card.voices() and name not in casting:
-                casting[name] = self._available(number, taken).id
-                taken.add(casting[name])
-        return (commission.keep({name: {"voice": voice} for name, voice in casting.items()}) if casting else card).voices()
-
-    @staticmethod
-    def _available(number: object, taken: set[str]) -> Voice:
-        """模型選的聲音已經有人用時，換同性別還沒用過的；都用完了才重複。"""
-        wanted = VOICES[number - 1] if isinstance(number, int) and 1 <= number <= len(VOICES) else None
-        if wanted and wanted.id not in taken:
-            return wanted
-        free = (v for v in VOICES if v.id not in taken and (not wanted or v.gender == wanted.gender))
-        return next(free, wanted or VOICES[0])

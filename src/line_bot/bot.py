@@ -26,7 +26,7 @@ from .card import PLAYER, Card, Traits
 from .chronicle import Chronicler
 from .content import Library
 from .llm import Message, Provider, Refused
-from .media import VOICES, Commission, Media, MediaError, Studio, find_voice
+from .media import Commission, Media, MediaError, Studio
 from .memory import LongTermMemory
 from .openrouter import ServiceError
 from .reply import ReplyWriter
@@ -34,6 +34,7 @@ from .screenplay import FILM_BEFORE, Stage
 from .store import Story, StoryStore
 from .story import CONTINUE, Beat
 from .turn import Cancelled, Turn, Turns
+from .voices import find_voice, voice_menu
 from .window import ContextWindow
 from .zh import to_traditional
 
@@ -206,14 +207,6 @@ def unknown_character(name: str, card: Card) -> str:
     return f"這個故事沒有「{name}」，目前角色：{'、'.join(card.names())}"
 
 
-def voice_menu(card: Card) -> str:
-    numbers = {v.id: str(i) for i, v in enumerate(VOICES, 1)}
-    chosen = card.voices()
-    cast = [f"- {name}：{numbers.get(chosen[name], chosen[name]) if name in chosen else '還沒選，第一次開口時自動決定'}" for name in card.names()]
-    voices = [f"{i}. {v.gender}，{v.description}" for i, v in enumerate(VOICES, 1)]
-    return "\n".join([*cast, "", "可以選的聲音：", *voices, "", "用「/voice 角色 編號」更換，也可以填 Fish Audio 的聲音 ID"])
-
-
 class _Command:
     """Studio 的委託人（media.Commission）：一次 /image、/sound 或 /video。"""
 
@@ -244,8 +237,9 @@ class _Command:
         """那段回覆已經被 /undo、/retry 或 /restart 收回或換掉了。"""
         return self._bot.stories.before(self._story.id, self._reply_id + 1, 1) != [self._reply]
 
-    def stage(self) -> Stage | None:
-        return Stage.restore(self._bot.stories.stage_before(self._story.id, self._reply_id))
+    def stage(self, *, filmed: bool = False) -> Stage | None:
+        before = self._reply_id + 1 if filmed else self._reply_id
+        return Stage.restore(self._bot.stories.stage_before(self._story.id, before))
 
     def keep_stage(self, stage: Stage) -> None:
         self._bot.stories.set_stage(self._reply_id, self._reply.text, stage.dump())

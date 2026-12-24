@@ -9,16 +9,22 @@ import os
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime
 
 import httpx
+import media_support
 import pytest
-from support import make_bot
-from test_media import (  # noqa: F401
-    CARD,
-    KENNY,
+from media_support import (
+    BASE,
+    DONE,
+    FILES,
+    JOB,
     LOOK,
     MP3,
+    OWNED,
+    PLACE,
+    PNG,
     PRINCESS,
     RECENT,
     SCENE,
@@ -26,13 +32,15 @@ from test_media import (  # noqa: F401
     SLEEVES,
     Director,
     Kept,
-    env,
+    Service,
+    drawn,
     jpg,
-    looks,
+    new_voices,
     person,
     spoken,
     url,
 )
+from support import KENNY, make_bot
 from test_session import Numbered, Screen
 
 from line_bot import avatars, dub, media, openrouter
@@ -42,18 +50,15 @@ from line_bot.bot import NO_STORY, TAIWAN, Kind
 from line_bot.card import PLAYER
 from line_bot.config import Settings
 from line_bot.llm import Message, Refused
-from line_bot.media import VOICES, Media, MediaError, MediaKind, Studio
+from line_bot.media import Media, MediaError, MediaKind
+from line_bot.screenplay import Stage
 from line_bot.session import ChannelSession
 from line_bot.store import StoryStore
 from line_bot.takes import Takes
 from line_bot.turn import Cancelled
+from line_bot.voices import VOICES
 
-BASE = "https://openrouter.ai/api/v1"
-JOB = {"id": "j1", "polling_url": f"{BASE}/videos/j1", "status": "pending"}
-DONE = JOB | {"status": "completed", "unsigned_urls": [f"{BASE}/videos/j1/content?index=0"]}
-
-# 定場圖要能存成 JPEG，所以服務回傳真的圖
-PNG = jpg((640, 360), kind="PNG")
+pytestmark = pytest.mark.usefixtures("media_files")
 
 
 def spot(character, position="in the center", look=""):
@@ -72,51 +77,6 @@ def script(*lines):
 SCRIPT = script(("ふん。", 2))
 
 
-class Service:
-    """OpenRouter 的替身。polls 是每次查詢影片進度的回應；例外會丟出來。"""
-
-    def __init__(self, polls=(DONE,), **responses):
-        self.polls, self.responses, self.requests = list(polls), responses, []
-
-    def __call__(self, request: httpx.Request) -> httpx.Response:
-        step = request.url.path.removeprefix("/api/v1/")
-        self.requests.append((step, json.loads(request.content) if request.content else None))
-        assert request.url.host == "openrouter.ai" and request.headers["authorization"] == "Bearer key"
-        match step:
-            case "audio/speech":
-                default = httpx.Response(200, content=MP3, headers={"content-type": "audio/mpeg"})
-            case "images":
-                default = httpx.Response(200, json={"data": [{"b64_json": base64.b64encode(PNG).decode()}]})
-            case "videos":
-                default = httpx.Response(202, json=JOB)
-            case "videos/j1":
-                default = self.polls.pop(0) if len(self.polls) > 1 else self.polls[0]
-            case "videos/j1/content":
-                default = httpx.Response(200, content=b"FILM")
-            case _:
-                raise AssertionError(step)
-        response = self.responses.get(step, default)
-        if isinstance(response, list):
-            response = response.pop(0) if len(response) > 1 else response[0]
-        if isinstance(response, Exception):
-            raise response
-        return httpx.Response(200, json=response) if isinstance(response, dict) else response
-
-    def steps(self):
-        return [step for step, _ in self.requests]
-
-    def body(self, step):
-        return next(body for s, body in self.requests if s == step)
-
-
-@pytest.fixture(autouse=True)
-def portraits(tmp_path, monkeypatch):
-    (tmp_path / "p.jpg").write_bytes(jpg())
-    monkeypatch.setattr("test_video.PORTRAITS", tmp_path)
-
-
-PORTRAITS = None
-OWNED = PRINCESS.with_fields("公主", portrait="p.jpg")
 PAIR = SISTERS
 for _name in SISTERS.names():
     PAIR = PAIR.with_fields(_name, portrait="p.jpg", look=f"look {len(_name)}")
@@ -126,7 +86,7 @@ def film(made, card=OWNED, recent=RECENT):
     """回傳（影片, 這次替角色決定的聲音）。"""
     kept = Kept(card)
     media = made.film(card, recent, kept)
-    return media, {name: voice for name, voice in kept.card.voices().items() if name not in card.voices()}
+    return media, new_voices(card, kept.card)
 
 
 @pytest.fixture(autouse=True)
@@ -142,8 +102,7 @@ def fast(monkeypatch):
 
 
 def studio(service=None, writer=None, **kw):
-    models = {"image_model": "draw", "sound_model": "speak", "video_model": "film", "portrait_dir": PORTRAITS, "stage_dir": PORTRAITS / "stages", "film_dir": PORTRAITS / "films"} | kw
-    return Studio(BASE, "key", writer or Director(SCRIPT, BOARD), transport=httpx.MockTransport(service or Service()), **models)
+    return media_support.studio(service, writer or Director(SCRIPT, BOARD), **kw)
 
 
 def test_film_shows_the_character_saying_the_line_in_their_own_voice():
@@ -164,6 +123,12 @@ def test_film_shows_the_character_saying_the_line_in_their_own_voice():
     assert service.body("images")["input_references"] == [url(jpg())]
     assert "She turns around." in video["prompt"]
     assert "<鏡頭>\n1. 公主：「哼。」\n</鏡頭>" in director.prompts[1] and "銀色長髮" in director.prompts[1]
+
+
+def test_character_in_a_film_does_not_get_the_narrators_voice():
+    # 模型替公主選了 2 號，但那是 /sound 旁白的聲音
+    _, casting = film(studio(narrator_voice=VOICES[1].id))
+    assert casting == {"公主": VOICES[0].id}
 
 
 def test_frame_and_motion_agree_on_what_the_player_holds():
@@ -202,13 +167,13 @@ def images(service):
 
 def jpg_again(data):
     """存成場景圖之後的樣子。"""
-    path = PORTRAITS / "again.jpg"
+    path = FILES / "again.jpg"
     avatars.portrait_jpg(data, path)
     return path.read_bytes()
 
 
 def stages():
-    return [url(path.read_bytes()) for path in sorted((PORTRAITS / "stages").glob("*.jpg"), key=os.path.getmtime)]
+    return [url(path.read_bytes()) for path in sorted((FILES / "stages").glob("*.jpg"), key=os.path.getmtime)]
 
 
 def test_every_shot_starts_from_the_same_picture_with_everyone_in_it():
@@ -245,7 +210,7 @@ def test_next_shot_goes_on_from_where_someone_moved_to(fast):
     assert "Everyone stays in place, seated or standing" in prompts[1]
     # 下一支從走動之後接下去
     assert [s.position for s in kept.last.spots] == ["on the left", "on the far left"]
-    assert url((PORTRAITS / "stages" / kept.last.picture).read_bytes()) == end
+    assert url((FILES / "stages" / kept.last.picture).read_bytes()) == end
 
 
 def test_shots_after_a_failed_move_wait_for_the_next_try():
@@ -294,7 +259,7 @@ def last():
 
 
 def film_next(kept, **changes):
-    blue = {"data": [{"b64_json": base64.b64encode(jpg((640, 360), color="blue")).decode()}]}
+    blue = drawn(jpg((640, 360), color="blue"))
     service, director = Service(images=blue), Director(NEXT_SCRIPT, TALK_BOARD | {"same_place": True} | changes)
     studio(service, director).film(kept.card, NEXT, kept)
     return images(service), director.prompts[1]
@@ -320,7 +285,7 @@ def test_new_place_is_drawn_from_nothing(last):
 
 
 def test_lost_picture_of_the_last_scene_is_drawn_again(last):
-    (PORTRAITS / "stages" / last.last.picture).unlink()
+    (FILES / "stages" / last.last.picture).unlink()
     drawn, _ = film_next(last)
     assert len(drawn) == 3 and len(drawn[0][1]) == 2
 
@@ -334,7 +299,124 @@ def test_resuming_still_uses_the_scene_it_started_from(last):
     assert studio(service, Director()).film(last.card, NEXT, last).data and "images" not in service.steps()
 
 
+COAT = "a red winter coat, a gray scarf"
+RAINCOAT = "the sleeves of a black raincoat"
 GLOVES = "black leather gloves, the sleeves of a navy trench coat"
+
+
+def dressed(board=TALK_BOARD, coat=COAT, sleeves=RAINCOAT):
+    """凜和玩家換了衣服，久遠沒有。"""
+    left, right = board["people"]
+    return board | {"people": [left, right | {"outfit": coat}], "player_outfit": sleeves}
+
+
+def test_everyone_wears_the_same_changed_clothes_in_every_shot():
+    service, kept = Service(), Kept(PAIR)
+    studio(service, Director(TALK_SCRIPT, dressed())).film(PAIR, TALK, kept)
+    opening, *frames = [prompt for prompt, _ in images(service)]
+    for prompt in (opening, *frames):
+        assert prompt.count(f"right now this person wears {COAT}.") == 1 and "look 1" not in prompt
+        assert prompt.count("Keep the face, hair and clothes exactly") == 1
+    motions = {b["duration"]: b["prompt"] for s, b in service.requests if s == "videos"}
+    assert f"The person on the right (wearing {COAT}) says" in motions[8] and "The person on the left (look 2) says" in motions[5]
+    for prompt in (*frames, *motions.values()):
+        assert f"right now the player wears {RAINCOAT}." in prompt
+    # 平常的樣子沒有變，之後的影片從這裡接下去
+    assert kept.card == PAIR.with_traits(spoken(kept.card.voices()))
+    assert [s.outfit for s in kept.last.spots] == ["", COAT] and kept.last.player_outfit == RAINCOAT
+
+
+def test_clothes_carry_over_to_the_next_film():
+    kept = Kept(PAIR)
+    studio(Service(), Director(TALK_SCRIPT, dressed())).film(PAIR, TALK, kept)
+    still, told = film_next(kept, **{k: dressed()[k] for k in ("people", "player_outfit")})
+    assert f"<上次的衣著>\n凜：{COAT}\n玩家：{RAINCOAT}\n</上次的衣著>" in told
+    # 穿的一樣就沿用上次的場景圖
+    assert len(still) == 2
+
+
+def test_clothes_stay_on_when_the_model_only_says_unchanged(changed):
+    film_next(changed, **{k: dressed(coat="unchanged", sleeves="same as before")[k] for k in ("people", "player_outfit")})
+    assert changed.last.outfits(changed.card) == ((changed.last.spots[1],), RAINCOAT) and changed.last.spots[1].outfit == COAT
+
+
+def test_scene_is_drawn_again_when_someone_changes_back():
+    kept = Kept(PAIR)
+    studio(Service(), Director(TALK_SCRIPT, dressed())).film(PAIR, TALK, kept)
+    back, _ = film_next(kept)
+    assert len(back) == 3 and "right now" not in back[0][0] and [s.outfit for s in kept.last.spots] == ["", ""]
+
+
+@pytest.mark.parametrize("written", [COAT, "unchanged"])
+def test_picture_shows_the_clothes_from_the_last_film_and_leaves_the_stage_alone(written):
+    kept = Kept(PAIR)
+    studio(Service(), Director(TALK_SCRIPT, dressed())).film(PAIR, TALK, kept)
+    before = kept.last
+    service = Service()
+    director = Director(PLACE | {"people": [person(2) | {"outfit": written}]})
+    studio(service, director).picture(kept.card, NEXT, kept)
+    assert f"<上次的衣著>\n凜：{COAT}\n</上次的衣著>" in director.prompts[0]
+    [(prompt, _)] = images(service)
+    assert f"In the center: the person in reference image 1. Keep the face, hair and body exactly as in that image, but not the clothes: right now this person wears {COAT}." in prompt
+    assert kept.last is before
+
+
+@pytest.fixture
+def changed():
+    """剛拍完凜和玩家都換了衣服的 TALK。"""
+    kept = Kept(PAIR)
+    studio(Service(), Director(TALK_SCRIPT, dressed())).film(PAIR, TALK, kept)
+    return kept
+
+
+def film_after(kept, *replies, **changes):
+    """照 replies 接著各拍一支只有久遠說話的影片，回傳最後一份分鏡的提示詞。"""
+    board = BOARD | changes
+    for i in range(len(replies)):
+        recent = [*TALK, *(Message("assistant", f"[久遠] 「{text}」") for text in replies[: i + 1])]
+        director = Director(script(("ねえ。", 1)), board)
+        studio(Service(), director).film(kept.card, recent, kept)
+    return director.prompts[-1]
+
+
+def test_clothes_of_someone_who_is_away_are_remembered(changed):
+    told = film_after(changed, "嗯。", "走吧。", "回來了。")
+    assert f"<上次的衣著>\n凜：{COAT}\n</上次的衣著>" in told
+    # 只記衣著：不在場的人不會被說成在上次的場景裡
+    assert "character 2" not in told and [s.name for s in changed.last.spots] == ["久遠"]
+    assert Stage.restore(json.loads(json.dumps(changed.last.dump()))) == changed.last
+    # 回來時換回平常的衣服：之前的不算了
+    film_next(changed)
+    assert changed.last.outfits(changed.card) == ((), "")
+
+
+@pytest.mark.parametrize(
+    "name, look, told", [(PLAYER, GLOVES, f"凜：{COAT}"), ("凜", "a girl in a blue dress", f"玩家：{RAINCOAT}")], ids=["player", "character"]
+)
+def test_clothes_start_over_for_whoever_got_a_new_look(changed, name, look, told):
+    changed.card = changed.card.with_fields(name, look=look)
+    assert f"<上次的衣著>\n{told}\n</上次的衣著>" in film_after(changed, "嗯。")
+
+
+def test_picture_of_a_filmed_reply_shows_the_clothes_in_that_film(tmp_path):
+    director = Director(TALK_SCRIPT, dressed(), SCENE)
+    bot = make_bot(Numbered(), StoryStore(tmp_path / "s.db"), studio=studio(writer=director))
+    story = bot.stories.start("a", PAIR)
+    bot.stories.record_turn(story.id, "kenny：嗯", TALK[0].text)
+    for command in ("/video", "/image"):
+        assert bot.respond(command, "a").kind is Kind.MEDIA
+    assert "<上次的衣著>\n（都和平常一樣）\n" in director.prompts[1]
+    assert f"<上次的衣著>\n凜：{COAT}\n</上次的衣著>" in director.prompts[2]
+
+
+def test_stage_saved_before_clothes_were_tracked_is_still_used(last):
+    saved = last.last.dump()
+    for added in ("player_outfit", "player_look", "away"):
+        del saved[added]
+    for spot in saved["spots"]:
+        del spot["outfit"]
+    assert Stage.restore(saved) == replace(last.last, player_look="")
+
 
 
 class Crew:
@@ -378,7 +460,7 @@ def test_next_film_starts_where_the_last_one_ended_even_after_a_restart(filming)
     deliver(bot.respond("/video", "a"))
     bot, crew = restart(), Walk()
     bot.studio = studio(service, crew)
-    assert (PORTRAITS / "stages" / last_stage(bot)["picture"]).is_file() and last_stage(bot, "b") is None
+    assert (FILES / "stages" / last_stage(bot)["picture"]).is_file() and last_stage(bot, "b") is None
     bot.stories.record_turn(bot.stories.active("a").id, "嗯", "[公主] 「哼。」")
     assert bot.respond("/video", "a").media and crew.starts() == ["by the window"]
 
@@ -463,10 +545,10 @@ def test_chats_sharing_a_film_both_remember_its_stage(filming):
 
 def test_new_portrait_is_drawn_into_the_next_film(last):
     """有自己立繪的角色可能沒有外觀文字，只有檔名會變。"""
-    avatars.portrait_jpg(jpg((600, 800), color="red"), PORTRAITS / "new.jpg")
+    avatars.portrait_jpg(jpg((600, 800), color="red"), FILES / "new.jpg")
     last.card = last.card.with_fields("凜", portrait="new.jpg")
     drawn, _ = film_next(last)
-    assert len(drawn) == 3 and drawn[0][1][1] == url((PORTRAITS / "new.jpg").read_bytes())
+    assert len(drawn) == 3 and drawn[0][1][1] == url((FILES / "new.jpg").read_bytes())
 
 
 def test_unreadable_last_frame_is_not_mistaken_for_the_new_positions(fast):
@@ -487,7 +569,7 @@ def test_shots_are_not_paid_again_when_the_last_frame_becomes_readable(fast):
         studio(Flaky(broken=3), Director(three, moving(PAIR_SHOT, PAIR_SHOT))).film(PAIR, talk, kept)
     fast.setattr(media, "last_frame", lambda clip: jpg((640, 360), color="green"))
     # 真的繪圖模型每次畫的都不同：重畫開頭圖就會重拍
-    again = {"data": [{"b64_json": base64.b64encode(jpg((640, 360), color="blue")).decode()}]}
+    again = drawn(jpg((640, 360), color="blue"))
     service = Service(images=again)
     assert studio(service, Director()).film(kept.card, talk, kept).data and service.steps().count("videos") == 1
 
@@ -503,7 +585,7 @@ def test_shots_next_to_a_failed_one_are_still_filmed():
 def test_finished_film_with_an_old_portrait_is_not_sent(last):
     kept = Kept(last.card)
     studio(Service(), Director(NEXT_SCRIPT, TALK_BOARD)).film(kept.card, NEXT, kept)
-    avatars.portrait_jpg(jpg((600, 800), color="red"), PORTRAITS / "new.jpg")
+    avatars.portrait_jpg(jpg((600, 800), color="red"), FILES / "new.jpg")
     card = kept.card.with_fields("凜", portrait="new.jpg")
     service = Service()
     studio(service, Director()).film(card, NEXT, Kept(card))
@@ -845,7 +927,7 @@ def test_leftovers_of_another_version_are_made_again():
     """部署了新版，上一版存的配音稿與分鏡欄位不同。"""
     with pytest.raises(MediaError):
         film(studio(Service(videos=httpx.Response(402, json={}))))
-    [folder] = (PORTRAITS / "films").iterdir()
+    [folder] = (FILES / "films").iterdir()
     for path in folder.iterdir():
         if path.read_bytes().startswith((b"[", b'{"start"')):
             path.write_text('[{"old": 1}]')
@@ -972,7 +1054,7 @@ def test_film_made_with_an_old_voice_is_not_sent_as_the_new_one():
                 self.card = self.card.with_fields("公主", voice="new")
             return super().keep(traits)
 
-    picture = {"data": [{"b64_json": base64.b64encode(jpg()).decode()}]}
+    picture = drawn(jpg())
     kept, service = Changed(PRINCESS.with_fields("公主", voice="old")), Service(images=picture)
     made = studio(service, Crew())
     made.film(kept.card, RECENT, kept)
@@ -1004,8 +1086,7 @@ class Different(Service):
         if request.url.path.endswith("images"):
             with contextlib.suppress(threading.BrokenBarrierError):
                 self.both.wait(0.3)
-            image = base64.b64encode(jpg(color=(next(self.drawn) * 40, 0, 0))).decode()
-            return httpx.Response(200, json={"data": [{"b64_json": image}]})
+            return httpx.Response(200, json=drawn(jpg(color=(next(self.drawn) * 40, 0, 0))))
         return response
 
 
@@ -1082,7 +1163,7 @@ def test_broken_recording_is_told_to_the_player_and_costs_nothing(filming, fast)
 
 
 @pytest.fixture
-def models(env):  # noqa: F811
+def models(env):
     for name in ("VIDEO_MODEL", "VIDEO_DAILY_LIMIT"):
         env.delenv(name, raising=False)
     env.setenv("LLM_BASE_URL", BASE)
@@ -1241,7 +1322,7 @@ def half_made():
     kept = Kept(PAIR)
     with pytest.raises(MediaError, match="1/2 段"):
         studio(Flaky(broken=2), Director(TALK_SCRIPT, TALK_BOARD)).film(PAIR, TALK, kept)
-    [folder] = (PORTRAITS / "films").iterdir()
+    [folder] = (FILES / "films").iterdir()
     [path] = [p for p in folder.iterdir() if p.read_bytes().startswith(b'{"start"')]
     return kept, path, json.loads(path.read_bytes())
 
@@ -1288,7 +1369,7 @@ def test_film_finished_from_an_old_storyboard_is_handed_over_until_the_player_ch
 def test_film_finished_before_players_had_a_look_is_still_handed_over():
     """上一版拍好、還沒送到的影片沒有記玩家的樣子：不重拍。"""
     film(studio())
-    takes = Takes(PORTRAITS / "films", tuple(m.text for m in RECENT))
+    takes = Takes(FILES / "films", tuple(m.text for m in RECENT))
     used = json.loads(takes.find("used"))
     made, old = takes.find(["film", used]), {name: traits for name, traits in used.items() if name}
     assert made and old != used
