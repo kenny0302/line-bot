@@ -46,6 +46,9 @@ class Screen:
             if sent is not None:
                 sent.append(ref)
 
+    def refused(self, error):
+        return isinstance(error, PermissionError)
+
     async def delete(self, place, sent):
         for ref in sent:
             del self.shown[ref]

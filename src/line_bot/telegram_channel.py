@@ -2,6 +2,7 @@
 
 import asyncio
 import html
+import io
 import logging
 import time
 from collections import defaultdict
@@ -28,6 +29,10 @@ POLL_TIMEOUT = 50
 TYPING_INTERVAL = 4
 RETRY_DELAY = 5
 MAX_FLOOD_RETRIES = 3
+# 上傳檔案：幾秒完全沒有進展算斷線、斷線後最多再試幾次、連同重試最久幾秒（同一個聊天的其他訊息都在等；被限速後重送另計）
+WRITE_TIMEOUT = 20
+UPLOAD_RETRIES = 2
+UPLOAD_LIMIT = 180
 # deleteMessages 一次最多 100 則
 DELETE_BATCH = 100
 # 送訊間隔：單一聊天約每秒 1 則，群組每分鐘 20 則
@@ -52,7 +57,7 @@ class TelegramAPI:
         self._files = f"https://api.telegram.org/file/bot{token}/"
         self._client = httpx.AsyncClient(
             base_url=f"https://api.telegram.org/bot{token}/",
-            timeout=httpx.Timeout(POLL_TIMEOUT + 15, connect=10),
+            timeout=httpx.Timeout(POLL_TIMEOUT + 15, connect=10, write=WRITE_TIMEOUT),
             transport=transport,
         )
 
@@ -61,18 +66,42 @@ class TelegramAPI:
         body = {k: v for k, v in params.items() if v is not None}
         for attempt in range(MAX_FLOOD_RETRIES + 1):
             try:
-                response = await self._client.post(method, **({"data": body, "files": files} if files else {"json": body}))
-                data = response.json()
-            except (httpx.HTTPError, ValueError) as e:
-                # 例外訊息可能帶有含 token 的網址，只留類別名稱
-                raise TelegramError(0, type(e).__name__) from None
+                async with asyncio.timeout(UPLOAD_LIMIT if files else None):
+                    data, status = await self._request(method, body, files)
+            except TimeoutError:
+                raise TelegramError(0, "UploadLimit") from None
             if data.get("ok"):
                 return data["result"]
             retry_after = (data.get("parameters") or {}).get("retry_after")
             if retry_after is None or attempt == MAX_FLOOD_RETRIES:
-                raise TelegramError(data.get("error_code", response.status_code), data.get("description", ""))
+                raise TelegramError(data.get("error_code", status), data.get("description", ""))
             # 被限速：等 Telegram 指定的秒數再送
             await _sleep(retry_after + 1)
+
+    async def _request(self, method: str, body: dict, files: dict | None) -> tuple[dict, int]:
+        """送出一次請求。檔案確定沒有傳完就斷線時重傳；可能已經送達時不重傳，免得聊天室出現兩份、又只收得回一份。"""
+        uploaded = False
+
+        async def trace(event: str, _info: dict) -> None:
+            nonlocal uploaded
+            uploaded = uploaded or event.endswith("send_request_body.complete")
+
+        retries = UPLOAD_RETRIES if files else 0
+        while True:
+            # 傳 bytes 時 httpx 一次寫完，寫入逾時算的是整個檔案；檔案物件會分塊寫，慢但有進展就不會逾時
+            opened = {field: (name, io.BytesIO(data)) for field, (name, data) in (files or {}).items()}
+            content = {"data": body, "files": opened, "extensions": {"trace": trace}} if files else {"json": body}
+            try:
+                response = await self._client.post(method, **content)
+                return response.json(), response.status_code
+            except (httpx.HTTPError, ValueError) as e:
+                # 例外訊息可能帶有含 token 的網址，只留類別名稱
+                name = type(e).__name__
+                if uploaded or not retries:
+                    raise TelegramError(0, name) from None
+            retries -= 1
+            log.warning("telegram %s upload broken off (%s), trying again", method, name)
+            await _sleep(RETRY_DELAY)
 
     async def download(self, file_id: str) -> bytes:
         """下載使用者傳來的檔案（Bot API 最大 20MB）。"""
@@ -327,6 +356,9 @@ class TelegramChannel:
         message_id = await self._post(target, {"files": {field: (media.filename, media.data)}}, method)
         if message_id is not None:
             sent.append(message_id)
+
+    def refused(self, error: Exception) -> bool:
+        return isinstance(error, TelegramError) and 400 <= error.code < 500 and error.code != 429
 
     async def delete(self, target: Target, ids: list[int]) -> None:
         """收回訊息。Telegram 只允許刪 48 小時內的訊息，群組裡玩家的訊息還要 bot 是管理員；刪不掉不影響後續。"""

@@ -1,5 +1,8 @@
 import asyncio
 import logging
+import socket
+import struct
+import traceback
 
 import httpx
 import pytest
@@ -352,6 +355,148 @@ def test_api_returns_result_and_retries_after_flood_limit(monkeypatch):
 
     assert asyncio.run(run()) == {"message_id": 1}
     assert seen == ["/bot123:SECRET/sendMessage"] * 2 and slept == [3]
+
+
+class LocalTelegram(httpx.AsyncHTTPTransport):
+    """把請求轉到本機真的 socket server：逾時、分塊寫入、斷線的行為只有真的連線才測得到。
+
+    plan 是各次連線怎麼收檔案；received 記下完整收到的內容。"""
+
+    def __init__(self, *plan):
+        super().__init__()
+        self.plan, self.connections, self.received = plan, 0, []
+        # 存在這裡：只有 coroutine 自己引用時會被回收，連線跟著關掉，測到的就不是卡住
+        self.forever = asyncio.Event()
+
+    async def handle_async_request(self, request):
+        host, port = self.server.sockets[0].getsockname()
+        request.url = request.url.copy_with(scheme="http", host=host, port=port)
+        return await super().handle_async_request(request)
+
+    async def serve(self, reader, writer):
+        step = self.plan[min(self.connections, len(self.plan) - 1)]
+        self.connections += 1
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            size = next(int(line.split(b":")[1]) for line in head.lower().split(b"\r\n") if line.startswith(b"content-length"))
+            if step == "stalls":
+                await self.forever.wait()
+            if step == "breaks off halfway":
+                await reader.readexactly(size // 10)
+                return self.reset(writer)
+            body = b""
+            while len(body) < size:
+                body += await reader.read(65536)
+                if step == "slow":
+                    await asyncio.sleep(0.01)
+            self.received.append(body)
+            if step == "breaks off before answering":
+                return self.reset(writer)
+            answer = b'{"ok": true, "result": {"message_id": 1}}'
+            writer.write(b"HTTP/1.1 200 OK\r\ncontent-length: %d\r\nconnection: close\r\n\r\n" % len(answer) + answer)
+            await writer.drain()
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+
+    def reset(self, writer):
+        writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        writer.transport.abort()
+
+
+# 比作業系統的 socket 緩衝區大，寫入才會等對方收
+SOUND = b"mp3" * 3_000_000
+
+
+def post(monkeypatch, *plan):
+    """回傳（結果或 TelegramError, server, 等了幾次）。"""
+    slept = []
+
+    async def fake_sleep(seconds):
+        slept.append(seconds)
+
+    async def run():
+        local = LocalTelegram(*plan)
+        local.server = await asyncio.start_server(local.serve, "127.0.0.1", 0, limit=65536)
+        api = TelegramAPI("123:SECRET", transport=local)
+        try:
+            sending = api.call("sendVoice", files={"voice": ("scene.mp3", SOUND)}, chat_id=1)
+            return await asyncio.wait_for(sending, 10), local, slept
+        except TelegramError as e:
+            return e, local, slept
+        finally:
+            await api.close()
+            local.server.close()
+
+    monkeypatch.setattr(tg, "_sleep", fake_sleep)
+    monkeypatch.setattr(tg, "WRITE_TIMEOUT", 0.5)
+    return asyncio.run(run())
+
+
+def test_slow_upload_that_keeps_moving_is_not_cut_off(monkeypatch):
+    result, local, _ = post(monkeypatch, "slow")
+    assert result == {"message_id": 1} and local.connections == 1 and SOUND in local.received[0]
+
+
+@pytest.mark.parametrize("broken", ["breaks off halfway", "stalls"])
+def test_upload_broken_off_is_sent_again_in_full(monkeypatch, broken):
+    result, local, slept = post(monkeypatch, broken, broken, "answers")
+    assert result == {"message_id": 1} and slept == [tg.RETRY_DELAY] * 2
+    assert len(local.received) == 1 and SOUND in local.received[0]
+
+
+def test_upload_that_may_have_arrived_is_not_sent_twice(monkeypatch):
+    result, local, slept = post(monkeypatch, "breaks off before answering")
+    assert isinstance(result, TelegramError) and len(local.received) == 1 and slept == []
+
+
+def test_upload_gives_up_without_leaking_the_token(monkeypatch, caplog):
+    result, local, _ = post(monkeypatch, "breaks off halfway")
+    assert isinstance(result, TelegramError) and local.connections == 3
+    assert "trying again" in caplog.text and "SECRET" not in caplog.text
+
+
+def test_upload_has_an_overall_limit(monkeypatch):
+    monkeypatch.setattr(tg, "UPLOAD_LIMIT", 0.2)
+    result, local, _ = post(monkeypatch, "stalls")
+    assert isinstance(result, TelegramError) and local.connections == 1
+
+
+@pytest.mark.parametrize("files", [None, {"voice": ("scene.mp3", b"mp3")}], ids=["message", "file"])
+def test_connection_errors_never_carry_the_token(monkeypatch, caplog, files):
+    tries, slept = [], []
+
+    def handler(request):
+        tries.append(1)
+        raise httpx.ConnectError(str(request.url))
+
+    async def fake_sleep(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(tg, "_sleep", fake_sleep)
+    with pytest.raises(TelegramError) as e:
+        asyncio.run(api_with(handler).call("sendVoice", files=files, chat_id=1))
+    assert "SECRET" not in "".join(traceback.format_exception(e.value)) + caplog.text
+    # 只有檔案會重傳；一般訊息和 long polling 失敗就回報
+    assert len(tries) == (3 if files else 1)
+
+
+@pytest.mark.parametrize(
+    "error, refused",
+    [
+        (TelegramError(400, "not enough rights"), True),
+        (TelegramError(403, "bot was blocked"), True),
+        (TelegramError(429, "Too Many Requests"), False),
+        (TelegramError(502, "Bad Gateway"), False),
+        (TelegramError(0, "WriteTimeout"), False),
+        (ValueError(), False),
+    ],
+    ids=lambda value: str(value),
+)
+def test_only_an_answer_from_telegram_counts_as_refused(tmp_path, error, refused):
+    ch, _ = make(tmp_path)
+    assert ch.refused(error) is refused
 
 
 def test_api_raises_telegram_error():

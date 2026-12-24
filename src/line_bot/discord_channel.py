@@ -229,6 +229,9 @@ class DiscordChannel:
     async def send_media(self, channel, media: Media, sent: list) -> None:
         sent.append(await channel.send(file=discord.File(io.BytesIO(media.data), media.filename)))
 
+    def refused(self, error: Exception) -> bool:
+        return isinstance(error, discord.HTTPException) and 400 <= error.status < 500 and error.status != 429
+
     async def _webhook(self, channel) -> discord.Webhook | None:
         parent = channel.parent if isinstance(channel, discord.Thread) else channel
         if not isinstance(parent, discord.TextChannel):

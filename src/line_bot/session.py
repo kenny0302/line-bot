@@ -38,6 +38,10 @@ class Platform[Place](Protocol):
         """送出圖片或語音，並把訊息參照加進 sent；送不出去就丟例外。"""
         ...
 
+    def refused(self, error: Exception) -> bool:
+        """send_media 丟出的例外是不是平台明確拒絕；不是的話（斷線、逾時、限速、平台故障）檔案可能已經送達。"""
+        ...
+
     async def delete(self, place: Place, sent: list[Any]) -> None:
         """收回訊息；刪不掉時記錄下來，不往外丟例外。"""
         ...
@@ -189,10 +193,14 @@ class ChannelSession[Place]:
     async def _send_media(self, place: Place, media: Media, sent: list[Any]) -> None:
         try:
             await self.platform.send_media(place, media, sent)
-        except Exception:
+        except Exception as e:
             log.exception("%s send %s failed", self.platform.name, media.filename)
-            again = "。修好後再打一次同樣的指令會直接重傳，不會重做" if media.resend else ""
-            text = f"（{media.kind.value}做好了，但是傳不出去：請確認 bot 在這裡有傳送檔案的權限{again}）"
+            if self.platform.refused(e):
+                again = "。修好後再打一次同樣的指令會直接重傳，不會重做" if media.resend else ""
+                text = f"（{media.kind.value}做好了，但是傳不出去：請確認 bot 在這裡有傳送檔案的權限{again}）"
+            else:
+                again = "會直接重傳，不會重做" if media.resend else "會重做一份"
+                text = f"（{media.kind.value}做好了，但是連線不穩，可能沒有傳到這裡。沒看到的話，請稍後再打一次同樣的指令，{again}）"
             await self.platform.send(place, [Beat(None, text)], sent)
         else:
             media.delivered()

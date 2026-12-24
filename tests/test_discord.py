@@ -1,5 +1,8 @@
 import asyncio
+from types import SimpleNamespace
 
+import aiohttp
+import discord
 import pytest
 from support import fail_on
 from support import make_bot as build_bot
@@ -418,3 +421,24 @@ def test_deleting_your_own_message_takes_back_the_reply(tmp_path):
 
     before = asyncio.run(run())
     assert ch.log == before
+
+
+def http_error(kind, status):
+    return kind(SimpleNamespace(status=status, reason=""), "")
+
+
+@pytest.mark.parametrize(
+    "error, refused",
+    [
+        (http_error(discord.Forbidden, 403), True),
+        (http_error(discord.HTTPException, 400), True),
+        (http_error(discord.HTTPException, 429), False),
+        (http_error(discord.DiscordServerError, 503), False),
+        (aiohttp.ServerDisconnectedError(), False),
+        (TimeoutError(), False),
+    ],
+    ids=["403", "400", "429", "503", "disconnected", "timeout"],
+)
+def test_only_an_answer_from_discord_counts_as_refused(tmp_path, error, refused):
+    channel, *_ = make(tmp_path)
+    assert channel.refused(error) is refused

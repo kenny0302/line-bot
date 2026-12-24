@@ -701,8 +701,16 @@ def test_failure_is_told_to_the_player(room):
 
 def test_player_is_told_when_the_file_cannot_be_sent(room):
     room.say("早安")
-    room.screen.send_media = fail_on(room.screen.send_media, 1)
-    assert "傳不出去" in room.say("/image")[-1]
+    room.screen.send_media = fail_on(room.screen.send_media, 1, PermissionError())
+    told = room.say("/image")[-1]
+    assert "傳不出去" in told and "權限" in told and "連線不穩" not in told
+
+
+def test_a_broken_connection_is_not_blamed_on_permissions(room):
+    room.say("早安")
+    room.screen.send_media = fail_on(room.screen.send_media, 1, ConnectionError())
+    told = room.say("/sound")[-1]
+    assert "連線不穩" in told and "會重做一份" in told and "權限" not in told
 
 
 @pytest.mark.parametrize("command", ["/image", "/video"])
