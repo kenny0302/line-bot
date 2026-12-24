@@ -112,7 +112,9 @@ class Kept:
         self.claimed -= 1
 
 
-HMPH = directed(("ふん。", "haughty and clipped", 2))
+NIGHT = ("夜が更けた。公主が振り向く。", "calm and slow", 0)
+# RECENT 最後一則的配音稿：旁白一句，公主一句
+HMPH = directed(NIGHT, ("ふん。", "haughty and clipped", 2))
 
 
 class Service:
@@ -190,7 +192,7 @@ def test_picture_is_drawn_from_the_portrait_and_a_written_scene():
     assert "早安" in before and f"1. 公主：{LOOK}" in passage
 
 
-def test_reading_mixes_a_chinese_narrator_with_a_japanese_character():
+def test_narrator_and_character_both_speak_japanese_in_their_own_voices():
     service, director = Service(), Director(HMPH)
     media, casting = read(studio(service, director), PRINCESS, RECENT)
     assert media == Media(MediaKind.SOUND, MP3, "scene.mp3")
@@ -198,7 +200,7 @@ def test_reading_mixes_a_chinese_narrator_with_a_japanese_character():
     body = {
         "model": "speak",
         "input": [
-            {"text": "夜深了。\n公主轉過身。", "voice": NARRATOR_VOICE},
+            {"text": NIGHT[0], "voice": NARRATOR_VOICE, "instructions": "calm and slow"},
             {"text": "ふん。", "voice": VOICES[1].id, "instructions": "haughty and clipped"},
         ],
         "response_format": "mp3",
@@ -206,7 +208,7 @@ def test_reading_mixes_a_chinese_narrator_with_a_japanese_character():
     assert service.requests == [("/api/v1/audio/speech", body, "Bearer key")]
     # 翻譯時看得到角色設定、前文，以及要翻的那幾句
     assert "銀色長髮，傲嬌" in director.prompts[0] and "早安" in director.prompts[0]
-    assert "<對白>\n1. 公主：哼。\n</對白>" in director.prompts[0]
+    assert "<對白>\n1. 旁白：夜深了。 公主轉過身。\n2. 公主：哼。\n</對白>" in director.prompts[0]
 
 
 def test_narrator_uses_the_configured_voice():
@@ -215,10 +217,20 @@ def test_narrator_uses_the_configured_voice():
     assert [turn["voice"] for turn in service.requests[0][1]["input"]] == ["teller", VOICES[1].id]
 
 
-def test_narration_alone_needs_no_translation():
-    director = Director(HMPH)
-    _, casting = read(studio(writer=director), PRINCESS, RECENT[:1])
-    assert casting == {} and director.prompts == []
+def test_narration_alone_is_read_in_japanese_by_the_narrator():
+    service = Service()
+    # 模型替旁白填了角色的聲音編號也不採用
+    read(studio(service, Director(directed(("幕が上がる。", "calm", 1)))), PRINCESS, RECENT[:1])
+    assert service.requests[0][1]["input"] == [{"text": "幕が上がる。", "voice": NARRATOR_VOICE, "instructions": "calm"}]
+
+
+def test_voice_the_model_gives_the_narrator_is_still_free_for_a_character():
+    _, casting = read(studio(writer=Director(directed(("夜が更けた。", "calm", 2), ("ふん。", "sharp", 2)))), PRINCESS, RECENT)
+    assert casting == {"公主": VOICES[1].id}
+
+
+def test_narrator_shares_no_voice_with_the_characters():
+    assert NARRATOR_VOICE not in {v.id for v in VOICES}
 
 
 @pytest.mark.parametrize(
@@ -296,9 +308,15 @@ def test_voice_is_shared_with_the_same_gender_when_all_are_taken():
         ConnectionError("overloaded"),
         {"lines": []},
         {"lines": [{"number": 1, "text": "ふん。"}]},
-        directed(("……", "sharp", 1)),
-        directed(("別以為我會因此感謝你", "sharp", 1)),
-        directed((None, "sharp", 1)),
+        directed(NIGHT, ("……", "sharp", 1)),
+        # 只有一句沒有翻：其他句的假名蓋不過去
+        directed(NIGHT, ("別以為我會因此感謝你", "sharp", 1)),
+        directed(("夜深了，公主慢慢地轉過身。", "calm", 0), ("ふん。", "sharp", 1)),
+        # 人名的「・」「ー」不算假名
+        directed(("艾莉絲・布萊克慢慢地走過來。", "calm", 0), ("ふん。", "sharp", 1)),
+        # 每句都短，合起來才看得出沒有翻
+        directed(("夜深了。", "calm", 0), ("別感謝我。", "sharp", 1)),
+        directed(NIGHT, (None, "sharp", 1)),
     ],
 )
 def test_bad_translation_is_tried_again_and_never_spoken(bad):
@@ -329,10 +347,11 @@ def test_script_with_missing_or_extra_lines_is_not_spoken(count, caplog):
     assert f"要 3 句，拿到 {count} 句" in caplog.text
 
 
-def test_short_line_without_kana_is_accepted():
+@pytest.mark.parametrize("line", ["大丈夫。", "前進！前進！前進！", "……大丈夫……、大丈夫。", "I love you, baby."])
+def test_japanese_line_without_kana_is_accepted(line):
     service = Service()
-    read(studio(service, Director(directed(("大丈夫。", "calm", 1)))), PRINCESS, RECENT)
-    assert service.requests[0][1]["input"][1]["text"] == "大丈夫。"
+    read(studio(service, Director(directed(NIGHT, (line, "calm", 1)))), PRINCESS, RECENT)
+    assert service.requests[0][1]["input"][1]["text"] == line
 
 
 def test_refused_translation_is_not_tried_again():

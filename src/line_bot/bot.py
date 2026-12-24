@@ -966,8 +966,8 @@ COMMANDS: dict[str, Command] = {
         Command(
             "sound",
             lambda b, r: b.depict(r.chat_id, lambda studio: studio.reading, r.turn),
-            "把上一段回覆唸出來（對白是日文）",
-            "把上一段回覆唸出來：旁白唸中文，角色用各自的聲音唸日文",
+            "把上一段回覆用日文唸出來",
+            "把上一段回覆用日文唸出來：旁白和每個角色各有自己的聲音",
         ),
         Command(
             "video",

@@ -24,7 +24,9 @@ class NotWritten(Exception):
     """沒有寫成；訊息是給玩家看的原因。"""
 
 
-_KANA = re.compile(r"[ぁ-ヿ]")
+# 不含「・」與「ー」：中文裡的外國人名也會用到
+_KANA = re.compile(r"[ぁ-ゖァ-ヺ]")
+_HAN = re.compile(r"[㐀-鿿]")
 _CJK = re.compile(r"[ぁ-ヿ㐀-鿿]")
 
 
@@ -147,15 +149,15 @@ READING_SCHEMA = {
     "properties": {
         "lines": {
             "type": "array",
-            "description": "每句對白一筆，順序與編號和原文相同",
-            "items": object_schema({"text": "日文對白", "tone": "語氣指示，英文"}, {"number": {"type": "integer"}, "voice": {"type": "integer", "description": "聲音編號"}}),
+            "description": "「對白」的每一行一筆，順序與編號和原文相同",
+            "items": object_schema({"text": "日文", "tone": "語氣指示，英文"}, {"number": {"type": "integer"}, "voice": {"type": "integer", "description": "聲音編號；旁白填 0"}}),
         },
     },
     "required": ["lines"],
     "additionalProperties": False,
 }
 
-READING_SYSTEM = "你是日語廣播劇的配音導演，把中文對白翻成自然的日語口語，並指導配音員怎麼說。"
+READING_SYSTEM = "你是日語廣播劇的配音導演，把中文的對白與旁白翻成自然的日語，並指導配音員怎麼說。"
 
 READING_PROMPT = """把「對白」逐句翻成日文，並決定每句的語氣。
 - text 是配音員要唸的日文：依角色的性格、身分、年齡與對聽話者的關係，選擇第一人稱、稱呼、敬語與語尾；意思不增不減。
@@ -163,7 +165,8 @@ READING_PROMPT = """把「對白」逐句翻成日文，並決定每句的語氣
 - tone 用 10 個英文單字以內寫出這句的情緒、快慢與力道，例如 haughty and clipped, hiding embarrassment。
   先依角色的性格定調，再依這一刻的情境調整；不同角色要有明顯差別。只寫聲音，不寫動作、劇情或秘密。
 - voice 是說這句的角色用的聲音，填「可用的聲音」的編號；要符合角色的性別、年齡與氣質。同一個角色每句都用同一個，不同角色不要選同一個。
-- 「設定」「前文」「這一段」只用來看懂對白，不要翻譯。
+- 「對白」裡標成「旁白」的那幾行是敘述：翻成朗讀小說用的日文，用常體；敘述裡稱玩家的「你」一律翻成「あなた」。tone 平靜，隨場面調整快慢；只有旁白的 voice 填 0。
+- 「設定」「前文」「這一段」只用來看懂要翻的句子，裡面的句子不要另外加進來。
 
 <設定>
 {card}
@@ -332,7 +335,7 @@ class Scene:
 
 @dataclass(frozen=True)
 class Performance:
-    """一句對白怎麼唸：日文、英文的語氣指示、模型替這個角色選的聲音（編號，1 起算，不保證有效）。"""
+    """一句對白或旁白怎麼唸：日文、英文的語氣指示、模型替這個角色選的聲音（編號，1 起算，不保證有效；旁白不使用）。"""
 
     text: str
     tone: str
@@ -525,7 +528,7 @@ class Screenwriter:
         return self._write(IMAGE_SYSTEM, prompt, IMAGE_SCHEMA, check, refused="這段畫面我沒辦法畫", failed="畫面描述沒有寫成功")
 
     def performances(self, card: Card, recent: Sequence[Message], lines: Sequence[tuple[str, str]], voices: Sequence[str]) -> list[Performance]:
-        """把對白 lines（角色、中文）寫成日文配音稿，一句對一句。日文不經過簡轉繁，漢字要維持日文的寫法。"""
+        """把 lines（角色或旁白、中文）寫成日文配音稿，一句對一句。日文不經過簡轉繁，漢字要維持日文的寫法。"""
 
         def check(made: dict) -> list[Performance]:
             try:
@@ -536,8 +539,8 @@ class Screenwriter:
             if len(performed) != len(lines):
                 raise ValueError(f"配音稿的句數不對：要 {len(lines)} 句，拿到 {len(performed)} 句")
             if not all(re.search(r"\w", p.text) for p in performed):
-                raise ValueError("配音稿有空的對白")
-            _check_japanese("".join(p.text for p in performed))
+                raise ValueError("配音稿有空的句子")
+            _check_japanese([p.text for p in performed])
             return performed
 
         prompt = READING_PROMPT.format(
@@ -545,7 +548,7 @@ class Screenwriter:
             voices=_numbered(voices),
             lines=_numbered([f"{name}：{' '.join(text.split())}" for name, text in lines]),
         )
-        return self._write(READING_SYSTEM, prompt, READING_SCHEMA, check, refused="這段對白我沒辦法唸", failed="對白沒有翻譯成功")
+        return self._write(READING_SYSTEM, prompt, READING_SCHEMA, check, refused="這段話我沒辦法唸", failed="這段話沒有翻譯成功")
 
     def storyboard(self, card: Card, recent: Sequence[Message], speeches: Sequence[Speech | None], last: Stage | None) -> Storyboard:
         """替最後一則回覆寫分鏡，speeches 的每一項拍一段；None 是沒有人說話的鏡頭。last 是這個故事上次拍片的場景。"""
@@ -663,10 +666,11 @@ def _numbered(items: Sequence[str]) -> str:
     return "\n".join(f"{i}. {item}" for i, item in enumerate(items, 1))
 
 
-def _check_japanese(said: str) -> None:
-    # 「大丈夫」這種短句本來就可能沒有假名
-    if len(said) > 8 and not _KANA.search(said):
-        raise ValueError("對白沒有翻成日文")
+def _check_japanese(texts: Sequence[str]) -> None:
+    # 「大丈夫」這種短句本來就可能沒有假名，所以短的合起來看；長的逐句看，才不會被其他句的假名蓋過
+    for said in ["".join(texts), *texts]:
+        if len(_HAN.findall(said)) > 6 and not _KANA.search(said):
+            raise ValueError(f"沒有翻成日文：{said:.20}")
 
 
 def _stage_notes(stage: Stage, names: list[str]) -> str:

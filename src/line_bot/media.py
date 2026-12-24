@@ -74,8 +74,8 @@ VOICES = (
     Voice("59a78821a8924989b70d2a63d588e8eb", "男", "年輕，冷靜、清楚"),
     Voice("d738c70d206149e69f8e3b6fc8af9d96", "男", "中年，溫暖、親切"),
 )
-# 旁白：雨薇，Fish 官方的中文女聲，台灣口音。多個聲音一起用時，每個都要指定
-NARRATOR_VOICE = "ebfc2bf5a84747bab0bfcba1a6c63f79"
+# 旁白：しおり，Fish 官方的日文女聲，適合朗讀故事。不放進 VOICES，角色才不會和旁白同聲
+NARRATOR_VOICE = "5da7f24e9e274f91b2b677669c818ce9"
 MAX_TONE = 80
 
 
@@ -383,28 +383,21 @@ class Studio:
                 portrait_jpg(self._service.draw(prompt, references, aspect_ratio).data, path)
 
     def reading(self, card: Card, recent: Sequence[Message], commission: Commission) -> Media:
-        """朗讀 recent 的最後一則：旁白唸中文，角色用各自的聲音唸日文。"""
+        """朗讀 recent 的最後一則：旁白與角色都唸日文，角色用各自的聲音。"""
         if not self._service.sound_model:
             raise MediaError("這個 bot 沒有開啟語音功能（SOUND_MODEL 沒有設定）")
         lines = reading_lines(card, recent[-1].text)
         if not lines:
             raise MediaError("這段回覆沒有可以唸的內容")
         with _making(MediaKind.SOUND):
-            said = [line for line in lines if line.speaker]
-            performed = self._direct(card, recent, said) if said else []
-            voices = self._cast(card, [(line.speaker, p.voice) for line, p in zip(said, performed, strict=True)], commission)
-            directed = iter(performed)
-            turns = []
-            for line in lines:
-                if line.speaker:
-                    turns.append(self._turn(next(directed), voices[line.speaker]))
-                else:
-                    turns.append({"text": line.text, "voice": self._narrator_voice})
+            script = list(zip(lines, self._direct(card, recent, lines), strict=True))
+            voices = self._cast(card, [(line.speaker, p.voice) for line, p in script if line.speaker], commission)
+            turns = [self._turn(p, voices[line.speaker] if line.speaker else self._narrator_voice) for line, p in script]
             commission.check()
             return Media(MediaKind.SOUND, self._service.speak(turns), "scene.mp3")
 
     def _direct(self, card: Card, recent: Sequence[Message], said: Sequence[Line]) -> list[Performance]:
-        return self._writer.performances(card, recent, [(line.speaker, line.text) for line in said], _voice_list())
+        return self._writer.performances(card, recent, [(line.speaker or st.NARRATOR, line.text) for line in said], _voice_list())
 
     @staticmethod
     def _turn(p: Performance, voice: str) -> dict[str, str]:
