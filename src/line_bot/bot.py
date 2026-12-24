@@ -9,7 +9,6 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from functools import partial
-from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -30,12 +29,13 @@ from .llm import Message, Provider, Refused
 from .media import VOICES, Commission, Media, MediaError, Studio, find_voice
 from .memory import LongTermMemory
 from .openrouter import ServiceError
+from .reply import ReplyWriter
 from .screenplay import FILM_BEFORE, Stage
 from .store import Story, StoryStore
-from .story import Beat
+from .story import CONTINUE, Beat
 from .turn import Cancelled, Turn, Turns
 from .window import ContextWindow
-from .zh import to_traditional, traditional_stream
+from .zh import to_traditional
 
 log = logging.getLogger(__name__)
 
@@ -51,13 +51,7 @@ NO_REPLY = "還沒有可以做成圖片、語音或影片的回覆"
 RESTART_WORDS = ("確定", "confirm", "yes")
 
 MAX_PLAYER_NAME = 20
-CONTINUE = "（繼續）"
 
-# 每輪附上的相關記憶條數、章節紀錄則數
-MEMORY_LIMIT = 12
-CHAPTER_LIMIT = 2
-# 搜尋記憶時附上上一段回覆結尾的字數
-QUERY_CONTEXT = 200
 # 玩家的語音訊息最長幾秒、檔案最大多少：音檔整個放進記憶體再送出去轉文字
 MAX_VOICE_SECONDS = 120
 MAX_VOICE_BYTES = 5_000_000
@@ -65,8 +59,6 @@ MAX_VOICE_BYTES = 5_000_000
 MAX_PICTURE_BYTES = 8 * 1024 * 1024
 # 語音訊息的 content type → 轉文字服務的格式名稱。Telegram 與 Discord 的語音訊息都是 ogg
 AUDIO_FORMATS = {"audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/x-m4a": "m4a", "audio/wav": "wav", "audio/webm": "webm"}
-# 串流在送出任何段落前失敗時的總嘗試次數
-STREAM_ATTEMPTS = 2
 
 
 @dataclass(frozen=True)
@@ -203,26 +195,11 @@ class Job:
             return reply.rest() if reply.rest else reply
 
 
-def memory_queries(text: str, recent: list[Message]) -> list[str]:
-    """搜尋記憶用的字串：玩家這句話，以及上一段回覆的結尾（「好」「然後呢」這種短句要靠它才找得到相關的事）。
-
-    兩者分開搜：接成一句的話，較長的結尾會蓋過玩家真正提到的人事物。
-    """
-    last = next((m.text for m in reversed(recent) if m.role == "assistant"), "")
-    return [q for q in ("" if text == CONTINUE else text, last[-QUERY_CONTEXT:]) if q.strip()]
-
-
 def last_turn(rows: list[tuple[int, Message]]) -> tuple[tuple[int, Message], tuple[int, Message]] | None:
     """最後一輪（玩家那句、回覆）；只有開場白時是 None。"""
     if len(rows) < 2 or rows[-1][1].role != "assistant" or rows[-2][1].role != "user":
         return None
     return rows[-2], rows[-1]
-
-
-def merge_ranked(results: list[list[str]], limit: int) -> list[str]:
-    """依名次輪流取各次搜尋的結果，去掉重複，最多 limit 筆。"""
-    ranked = (item for rank in zip_longest(*results) for item in rank if item is not None)
-    return list(dict.fromkeys(ranked))[:limit]
 
 
 def unknown_character(name: str, card: Card) -> str:
@@ -235,10 +212,6 @@ def voice_menu(card: Card) -> str:
     cast = [f"- {name}：{numbers.get(chosen[name], chosen[name]) if name in chosen else '還沒選，第一次開口時自動決定'}" for name in card.names()]
     voices = [f"{i}. {v.gender}，{v.description}" for i, v in enumerate(VOICES, 1)]
     return "\n".join([*cast, "", "可以選的聲音：", *voices, "", "用「/voice 角色 編號」更換，也可以填 Fish Audio 的聲音 ID"])
-
-
-class _Interrupted(Exception):
-    """串流中途失敗且已送出部分段落。"""
 
 
 class _Command:
@@ -320,7 +293,7 @@ class Bot:
         self.avatar_dir = avatar_dir
         # 立繪只給繪圖模型參考，不對外公開
         self.portrait_dir = portrait_dir
-        self.window = window
+        self.replies = ReplyWriter(llm, memory, window)
         # 做圖片、語音與影片；None 表示沒有開啟
         self.studio = studio
         # 每天最多做幾段影片，所有聊天共用
@@ -628,41 +601,6 @@ class Bot:
             self.stories.update_card(s.id, card)
         return None
 
-    def _generate(
-        self, system: str, history: list[Message], card: Card, keep: list[str], emit, turn: Turn
-    ) -> tuple[str, list[Beat]]:
-        """回傳（完整回覆、尚未送出的段落）。keep 是簡轉繁時不能改的名字。"""
-        names = card.names()
-        for attempt in range(STREAM_ATTEMPTS):
-            answer, sent = "", 0
-            try:
-                for piece in traditional_stream(turn.read(self.llm.stream(system, history)), keep):
-                    answer += piece
-                    # parse_script 會合併同角色的連續段落，所以除了最後一段，其餘都已定稿
-                    done = st.parse_script(answer, names)[:-1]
-                    if emit and len(done) > sent:
-                        try:
-                            emit(done[sent:])
-                        except Exception:
-                            # 平台送到一半失敗：畫面上可能已有部分段落，不能當成還沒送出就重來
-                            log.exception("emit failed after %d beats", sent)
-                            raise _Interrupted() from None
-                        sent = len(done)
-            except (Refused, Cancelled, _Interrupted):
-                raise
-            except Exception:
-                if sent:
-                    # 已經送出部分內容，這輪不存檔，提示玩家重來
-                    log.exception("stream interrupted after %d beats", sent)
-                    raise _Interrupted() from None
-                if attempt + 1 == STREAM_ATTEMPTS:
-                    raise
-                # 上游（尤其免費模型）偶爾一開頭就斷線；還沒送出任何內容，重送玩家不會察覺
-                log.warning("stream failed before any beat, retrying", exc_info=True)
-                continue
-            return answer, st.parse_script(answer, names)[sent:]
-        raise AssertionError("unreachable")
-
     def player_name(self, chat_id: str, player: Player | None) -> str | None:
         if not player:
             return None
@@ -706,7 +644,7 @@ class Bot:
             if not s:
                 return Reply([sys(NO_STORY)])
             recent = [m for _, m in rows]
-            answer, beats = self._produce(s, said, text, recent, emit, turn)
+            answer, beats = self.replies.write(s, recent, said, emit, turn, query=text)
             if not turn.settle():
                 return Reply([], Kind.CANCELLED)
             if answer is None:
@@ -718,27 +656,6 @@ class Bot:
         # 記憶抽取與摘要都要再呼叫 LLM，放背景執行不拖慢回覆
         self.chronicler.turn_finished(chat_id, s.id)
         return Reply(beats, Kind.STORY, turn)
-
-    def _produce(
-        self, s, said: str, query: str, recent: list[Message], emit, turn: Turn
-    ) -> tuple[str | None, list[Beat]]:
-        """對玩家的 said 生成回覆。成功回傳（完整回覆、尚未送出的段落）；失敗回傳（None、要給玩家看的說明）。"""
-        memories, chapters = self._recall(s, memory_queries(query, recent))
-        system, history = self.window.prompt(s, recent, said, memories, chapters)
-        try:
-            answer, beats = self._generate(system, history, s.card, st.proper_names(s.card, [*recent, Message("user", said)]), emit, turn)
-        except Cancelled:
-            return None, []
-        except _Interrupted:
-            return None, [sys("（回覆中斷了，這段不會記錄，請再傳一次）")]
-        except Refused:
-            return None, [sys("（這段劇情我沒辦法寫，換個方向試試？）")]
-        except Exception:
-            log.exception("llm chat failed")
-            return None, [sys("（AI 暫時無法回應，請稍後再試）")]
-        if not answer.strip():
-            return None, [sys("（AI 沒有產生回覆）")]
-        return answer, beats
 
     def regenerate(
         self, chat_id: str, emit: Callable[[list[Beat]], None] | None = None, turn: Turn | None = None
@@ -754,7 +671,7 @@ class Bot:
             (user_id, user_msg), (reply_id, _) = last
             turn.id = user_id
             recent = [m for _, m in rows[:-2]]
-            answer, beats = self._produce(s, user_msg.text, user_msg.text, recent, emit, turn)
+            answer, beats = self.replies.write(s, recent, user_msg.text, emit, turn)
             if not turn.settle():
                 return Reply([], Kind.CANCELLED)
             if answer is None:
@@ -842,19 +759,6 @@ class Bot:
             if turn_id is not None:
                 turn.id = turn_id
         return Reply([], Kind.MEDIA, turn, media)
-
-    def _recall(self, s, queries: list[str]) -> tuple[list[str], list[str]]:
-        """回傳（相關記憶、相關章節紀錄）；搜尋失敗就當作沒有，不擋對話。"""
-        try:
-            memories = [self.memory.search(s.chat_id, s.id, q, limit=MEMORY_LIMIT) for q in queries]
-            # 章節紀錄在舊對話併入前情提要時才產生，還沒摘要過就不用找
-            chapters = [
-                self.memory.search_chapters(s.chat_id, s.id, q, limit=CHAPTER_LIMIT) for q in queries if s.summary
-            ]
-        except Exception:
-            log.exception("memory search failed")
-            return [], []
-        return merge_ranked(memories, MEMORY_LIMIT), merge_ranked(chapters, CHAPTER_LIMIT)
 
     def _cast(self, chat_id: str) -> str:
         s = self.stories.active(chat_id)

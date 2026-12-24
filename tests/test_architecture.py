@@ -23,7 +23,7 @@ def calls(path: Path):
 
 
 def test_model_output_is_converted_where_the_names_are_known():
-    """Provider 回傳原文，直接拿去用會漏掉簡轉繁。story.py 的函式與 Bot._generate 會帶著名字轉換。
+    """Provider 回傳原文，直接拿去用會漏掉簡轉繁。story.py 的函式與 ReplyWriter 會帶著名字轉換。
 
     screenplay.py 的產出是英文與日文，不能轉。
     """
@@ -44,7 +44,7 @@ def test_model_output_is_converted_where_the_names_are_known():
         for path in SRC.rglob("*.py")
         if path.parent.name != "llm" and path.name not in ("story.py", "screenplay.py")
         for function, name, line in scan(ast.parse(path.read_text(encoding="utf-8"), str(path)))
-        if (path.name, function) != ("bot.py", "_generate")
+        if (path.name, function) != ("reply.py", "_stream")
     ]
     assert not violations, "\n".join(violations)
 

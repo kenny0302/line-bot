@@ -8,10 +8,10 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from support import make_bot
+from support import CARD, make_bot
 from test_discord import FakeUser
 from test_discord import make as make_discord
-from test_session import CARD, Numbered, Screen, Stuck
+from test_session import Numbered, Screen, Stuck
 from test_telegram import KENNY as TELEGRAM_KENNY
 from test_telegram import PRIVATE, message
 from test_telegram import make as make_telegram

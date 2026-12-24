@@ -5,17 +5,12 @@ import contextlib
 import threading
 
 import pytest
-from support import fail_on, make_bot
+from support import CARD, fail_on, make_bot
 
 from line_bot.bot import Picture, Player
-from line_bot.card import Card
 from line_bot.session import ChannelSession
 from line_bot.store import StoryStore
 from line_bot.turn_queue import WORKERS
-
-CARD = Card.from_dict({
-    "title": "王城", "world": "", "user_role": "", "cast": [{"name": "公主", "description": "傲嬌"}], "opening_scene": "",
-})
 
 
 class Screen:

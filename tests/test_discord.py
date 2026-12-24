@@ -367,7 +367,7 @@ def test_interrupted_turn_retracts_what_was_already_sent(tmp_path):
 
     async def run():
         await dc.handle(ch, "/play s", FakeUser())
-        dc.bot.llm = DropsMidStream()
+        dc.bot.replies.llm = DropsMidStream()
         await dc.handle(ch, "早安", FakeUser())
 
     asyncio.run(run())
@@ -389,7 +389,7 @@ def test_send_failure_mid_stream_retracts_what_went_out(tmp_path):
     async def run():
         await dc.handle(ch, "/play s", FakeUser())
         before = list(ch.log)
-        dc.bot.llm = LongFirstBeat()
+        dc.bot.replies.llm = LongFirstBeat()
         # 旁白那段拆成兩則，第二則送不出去
         webhook.send = fail_on(webhook.send, 2)
         dc._webhook = same_webhook

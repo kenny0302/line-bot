@@ -6,8 +6,8 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from support import DeferredExecutor, make_bot
-from test_session import CARD, Numbered, Screen
+from support import CARD, DeferredExecutor, make_bot
+from test_session import Numbered, Screen
 
 from line_bot.bot import NO_UNDO, Kind, Player
 from line_bot.memory import NullMemory
@@ -152,12 +152,12 @@ def test_undo_during_retry_keeps_the_old_reply(tmp_path):
 def test_undo_after_a_failed_message_does_not_touch_the_turn_before_it(tmp_path):
     bot = make(tmp_path)
     bot.respond("早安", "c", emit=lambda beats: None)
-    before, works = saved(bot), bot.llm
+    before, works = saved(bot), bot.replies.llm
 
     def broken(system, history):
         raise RuntimeError("upstream down")
 
-    bot.llm = SimpleNamespace(stream=broken)
+    bot.replies.llm = SimpleNamespace(stream=broken)
     assert bot.respond("走吧", "c", emit=lambda beats: None).kind is Kind.FAILED
     assert bot.respond("/undo", "c").kind is Kind.UNDONE and saved(bot) == before
     # 失敗的那句收回後，下一次才輪到上一輪
@@ -165,7 +165,7 @@ def test_undo_after_a_failed_message_does_not_touch_the_turn_before_it(tmp_path)
 
     # 失敗之後又成功了，就不再記得失敗的那句
     bot.respond("走吧", "c", emit=lambda beats: None)
-    bot.llm = works
+    bot.replies.llm = works
     bot.respond("早安", "c", emit=lambda beats: None)
     bot.respond("/undo", "c")
     assert saved(bot) == []
@@ -326,7 +326,7 @@ class Casting(Numbered):
 
 def after_casting(table, *then):
     """早安 → /addnpc 做到一半時依序執行 then → 全部做完。"""
-    llm = table.bot.llm
+    llm = table.bot.replies.llm
 
     async def run():
         said = await table.say("早安")
@@ -433,7 +433,7 @@ def test_undo_takes_back_the_error_notice_with_the_failed_message(table):
         def broken(system, history):
             raise RuntimeError("upstream down")
 
-        table.bot.llm = SimpleNamespace(stream=broken)
+        table.bot.replies.llm = SimpleNamespace(stream=broken)
         await table.say("走吧")
         assert len(table.shown) == 5
         await table.say("/undo")

@@ -442,7 +442,7 @@ def test_failed_retry_retracts_nothing(tmp_path):
     async def run():
         await ch.handle(PRIVATE, "/play s", KENNY)
         await chat_once(ch, api)
-        ch.bot.llm = Down()
+        ch.bot.replies.llm = Down()
         api.calls.clear()
         await ch.handle(PRIVATE, "/retry", KENNY)
 
@@ -465,9 +465,9 @@ def test_interrupted_retry_retracts_the_partial_reply_and_keeps_the_old_one(tmp_
     async def run():
         await ch.handle(PRIVATE, "/play s", KENNY)
         old = await chat_once(ch, api)
-        ch.bot.llm = DropsMidStream()
+        ch.bot.replies.llm = DropsMidStream()
         partial = await chat_once(ch, api, "/retry")
-        ch.bot.llm = StreamLLM()
+        ch.bot.replies.llm = StreamLLM()
         await chat_once(ch, api, "/retry")
         return old, partial
 
@@ -481,7 +481,7 @@ def test_interrupted_turn_retracts_what_was_already_sent(tmp_path):
 
     async def run():
         await ch.handle(PRIVATE, "/play s", KENNY)
-        ch.bot.llm = DropsMidStream()
+        ch.bot.replies.llm = DropsMidStream()
         return await chat_once(ch, api)
 
     sent = asyncio.run(run())
@@ -566,7 +566,7 @@ def test_send_failure_mid_stream_still_retracts_what_went_out(tmp_path):
         await ch.handle(PRIVATE, "/play s", KENNY)
         api.calls.clear()
         api.last_id = 100
-        ch.bot.llm = LongFirstBeat()
+        ch.bot.replies.llm = LongFirstBeat()
         # 第一段拆成兩則，第二則送不出去（例如連線中斷）
         api.call = fail_on(api.call, 2, TelegramError(0, "ConnectError"), when=lambda method, **_: method == "sendMessage")
         await ch.handle(PRIVATE, "早安", KENNY)

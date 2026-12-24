@@ -13,6 +13,8 @@ if TYPE_CHECKING:
     from .card import Card
 
 NARRATOR = "旁白"
+# /continue 時記下的玩家那句
+CONTINUE = "（繼續）"
 
 NPC_FIELDS = {
     "name": "名字",

@@ -3,10 +3,16 @@
 from concurrent.futures import Future
 
 from line_bot import story as st
-from line_bot.bot import Bot
+from line_bot.bot import Bot, Player
+from line_bot.card import Card
 from line_bot.chronicle import Chronicler
 from line_bot.memory import NullMemory
 from line_bot.window import ContextWindow
+
+KENNY = Player("1", "kenny")
+CARD = Card.from_dict({
+    "title": "王城", "world": "", "user_role": "", "cast": [{"name": "公主", "description": "傲嬌"}], "opening_scene": "",
+})
 
 
 class Streams:
