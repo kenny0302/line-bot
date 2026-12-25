@@ -153,6 +153,25 @@ def test_chat_returns_beats_and_prompt_has_whole_cast(bot, llm):
     assert texts(llm.history) == [STORY_START, CARD["opening_scene"], "@公主 我是來保護您的"]
 
 
+def test_prompt_keeps_the_model_from_making_up_names(bot, llm):
+    bot.respond("/new 王城", "c")
+    bot.respond("@公主 你好", "c")
+    for rule in (
+        "玩家自己在劇情裡說出的名字",
+        "已經記在前情提要或相關記憶裡的也算",
+        "設定寫明的名字",
+        "不要替玩家取名或猜姓氏",
+        "來稱呼",
+        "照設定逐字寫",
+        "不換譯名",
+        "也不要替他加上",
+        "被問到全名時照樣只說設定裡的名字",
+        "都照常",
+        "之後都用同一個名字",
+    ):
+        assert rule in llm.system, rule
+
+
 @pytest.mark.parametrize("broken", [{"appearance": "金髮"}, {"name": " "}, {"name": None}, "公主"])
 def test_generated_characters_without_a_name_never_become_a_story(bot, llm, monkeypatch, broken):
     bot.respond("/new 王城", "c")

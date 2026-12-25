@@ -87,8 +87,8 @@ def test_folding_by_size_leaves_room_for_the_next_turns():
 
 
 def test_the_last_turn_is_never_folded():
-    backlog = rows(turns(2, size=900))
-    assert [i for i, _ in window(1000).to_fold(STORY, backlog)] == [1]
+    backlog = rows(turns(2, size=400))
+    assert [i for i, _ in window(1000).to_fold(STORY, backlog)] == [1, 2]
     assert window(1000).to_fold(STORY, backlog[2:]) == []
 
 
