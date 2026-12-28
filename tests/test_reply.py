@@ -9,8 +9,8 @@ from support import CARD, make_bot
 from line_bot.llm import Message, Refused
 from line_bot.memory import NullMemory
 from line_bot.reply import ReplyWriter
+from line_bot.script import CONTINUE, Beat
 from line_bot.store import Story, StoryStore
-from line_bot.story import CONTINUE, Beat
 from line_bot.turn import Turn
 from line_bot.window import ContextWindow
 

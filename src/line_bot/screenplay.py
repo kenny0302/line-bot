@@ -5,7 +5,8 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field, replace
 
-from .card import PLAYER, Card, Traits
+from .blocks import fill
+from .card import PLAYER, Card, Traits, object_schema
 from .draft import Draft
 from .figures import (
     HANDS_FREE,
@@ -22,7 +23,7 @@ from .figures import (
     with_portraits,
 )
 from .llm import Message, Provider, Refused
-from .story import object_schema, transcript
+from .records import transcript
 from .zh import to_traditional
 
 log = logging.getLogger(__name__)
@@ -469,6 +470,18 @@ class Stage:
         changed = tuple(s for s in (*self.spots, *self.away) if s.outfit and s.name in looks and looks[s.name] == s.look)
         return changed, self.player_outfit if self.player_look == card.look(PLAYER) else ""
 
+    def shows(self, start: "Stage", portraits: dict[str, str]) -> bool:
+        """這個場景的圖能不能直接當 start 的定場圖：地點、每個人的位置與衣著、畫風都一樣，照的也是同一批立繪（角色名 → 檔名）。"""
+        return self.portraits == portraits and (self.place, self.spots, self.style) == (start.place, start.spots, start.style)
+
+    def drawn(self, picture: str, portraits: dict[str, str]) -> "Stage":
+        """畫好了：picture 是圖的檔名（沒有圖是空字串），portraits 是畫的時候每個人的立繪檔名。"""
+        return replace(self, picture=picture, portraits=portraits)
+
+    def undrawn(self, last: "Stage") -> "Stage":
+        """這次沒有畫場景：記著 last 的圖，下一支才認得這個房間。不記立繪，下次圖裡的人才會重畫。"""
+        return replace(self, picture=last.picture)
+
     def dump(self) -> dict:
         """存成 JSON 的樣子；load 與 restore 讀回來。"""
         return asdict(self)
@@ -588,7 +601,7 @@ class Screenwriter:
             return looks
 
         failed = "角色的外觀沒有寫成功"
-        prompt = LOOK_PROMPT.format(card=card.render(), names=_numbered(names))
+        prompt = fill(LOOK_PROMPT, card=card.render(), names=_numbered(names))
         return self._write(LOOK_SYSTEM, prompt, LOOK_SCHEMA, check, refused=failed, failed=failed)
 
     def seen(self, picture: bytes, before: str = "") -> Seen:
@@ -634,7 +647,7 @@ class Screenwriter:
             return _one_line("，".join(pieces))
 
         failed = "原本的年齡與身高沒有整理成功"
-        return self._write(KEPT_SYSTEM, KEPT_PROMPT.format(appearance=appearance), KEPT_SCHEMA, check, refused=failed, failed=failed)
+        return self._write(KEPT_SYSTEM, fill(KEPT_PROMPT, appearance=appearance), KEPT_SCHEMA, check, refused=failed, failed=failed)
 
     def player_look(self, card: Card, wish: str = "") -> str:
         """替玩家寫一句固定的英文：影片裡看得到的手、袖子與配件。wish 是玩家自己想要的樣子。"""
@@ -646,7 +659,7 @@ class Screenwriter:
             return look
 
         failed = "你在影片裡的樣子沒有寫成功"
-        prompt = PLAYER_LOOK_PROMPT.format(card=card.render(), wish=wish or "（無）")
+        prompt = fill(PLAYER_LOOK_PROMPT, card=card.render(), wish=wish or "（無）")
         return self._write(LOOK_SYSTEM, prompt, PLAYER_LOOK_SCHEMA, check, refused="這個樣子我沒辦法寫", failed=failed)
 
     def scene(self, card: Card, recent: Sequence[Message], last: Stage | None = None) -> Scene:
@@ -661,7 +674,7 @@ class Screenwriter:
             names = with_portraits([f.spot for f in figures])
             return Scene(ILLUSTRATION.format(style=_style(names), people=people, **view), names)
 
-        prompt = IMAGE_PROMPT.format(**_context(card, recent), cast=cast_list(looks), outfits=last_outfits(changed))
+        prompt = fill(IMAGE_PROMPT, **_context(card, recent), cast=cast_list(looks), outfits=last_outfits(changed))
         return self._write(IMAGE_SYSTEM, prompt, IMAGE_SCHEMA, check, refused="這段畫面我沒辦法畫", failed="畫面描述沒有寫成功")
 
     def performances(self, card: Card, recent: Sequence[Message], lines: Sequence[tuple[str, str]], voices: Sequence[str]) -> list[Performance]:
@@ -677,7 +690,8 @@ class Screenwriter:
             _check_japanese([p.text for p in performed])
             return performed
 
-        prompt = READING_PROMPT.format(
+        prompt = fill(
+            READING_PROMPT,
             **_context(card, recent),
             voices=_numbered(voices),
             lines=_numbered([f"{name}：{' '.join(text.split())}" for name, text in lines]),
@@ -719,7 +733,8 @@ class Screenwriter:
             return Storyboard(start, replace(start, spots=now), same, opening, tuple(shots), card.look(PLAYER))
 
         said = [f"{s.speaker}：「{' '.join(s.lines)}」" if s else "（沒有人說話）" for s in speeches]
-        prompt = FILM_PROMPT.format(
+        prompt = fill(
+            FILM_PROMPT,
             **_context(card, recent, FILM_BEFORE),
             last=_stage_notes(last, list(looks)) if last else "（無）",
             cast=cast_list(looks),

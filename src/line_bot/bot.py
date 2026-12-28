@@ -12,7 +12,6 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import story as st
 from .avatars import (
     MAX_PIXELS,
     PORTRAIT_MIN,
@@ -22,7 +21,8 @@ from .avatars import (
     keep_avatar,
     keep_portrait,
 )
-from .card import PLAYER, Card, Traits
+from .blocks import no_tags
+from .card import PLAYER, Card, NameTaken, Traits, Underage, create_card, create_npc
 from .chronicle import Chronicler
 from .content import Library
 from .llm import Message, Provider, Refused
@@ -31,8 +31,8 @@ from .memory import LongTermMemory
 from .openrouter import ServiceError
 from .reply import ReplyWriter
 from .screenplay import FILM_BEFORE, NotWritten, Screenwriter, Stage
+from .script import CONTINUE, NARRATOR, Beat
 from .store import Story, StoryStore
-from .story import CONTINUE, Beat
 from .turn import Cancelled, Turn, Turns
 from .voices import find_voice, voice_menu
 from .window import ContextWindow
@@ -53,7 +53,8 @@ RESTART_WORDS = ("確定", "confirm", "yes")
 ADULT_WORDS = {"開": True, "開啟": True, "on": True, "關": False, "關閉": False, "off": False}
 ADULT_ON = (
     "已開啟成人向：之後的親密場面會直接寫出來。\n"
-    "只影響故事的文字：/image、/video 照樣畫成適合所有年齡的畫面；這類段落請不要用 /sound，語音服務的條款不允許。\n"
+    "只影響故事的文字：/image、/video 照樣畫成適合所有年齡的畫面。\n"
+    "這類段落請不要用 /sound 或 /video：兩者都會把台詞送去配音，語音服務的條款不允許。\n"
     "「/adult 關」改回含蓄的寫法"
 )
 ADULT_OFF = "已關閉成人向：之後的親密場面會含蓄帶過"
@@ -211,15 +212,16 @@ def last_turn(rows: list[tuple[int, Message]]) -> tuple[tuple[int, Message], tup
     return rows[-2], rows[-1]
 
 
-def under_18(card: Card) -> str:
-    return f"{'、'.join(card.minors())}的設定寫著未成年或中小學生"
+def under_18(where: list[str]) -> str:
+    """where 是 Card.minors() 找到的地方。"""
+    return f"{'、'.join(where)}的設定寫著未成年或中小學生"
 
 
 def adult_status(card: Card) -> str:
     if not card.adult:
         return "成人向：關，親密場面會含蓄帶過。\n「/adult 開」開啟：只影響故事的文字，角色必須都是成年人"
-    if card.minors():
-        return f"成人向：開著，但沒有作用，因為{under_18(card)}"
+    if not card.explicit():
+        return f"成人向：開著，但沒有作用，因為{under_18(card.minors())}"
     return "成人向：開，親密場面會直接寫出來。\n「/adult 關」關閉"
 
 
@@ -235,19 +237,29 @@ class _Command:
         self._reply_id, self._reply = reply_id, reply
         self._card = story.card
         self._day = ""
+        self._lapsed = False
 
     def keep(self, traits: Traits) -> Card:
         kept: list[Card] = []
 
-        def fill(s: Story) -> Card:
+        def fill(s: Story) -> tuple[Card, str]:
             # 製作期間設定可能被 /addnpc、/avatar、/voice 改過：補在最新的設定上
             kept.append(s.card.with_traits(traits))
-            return kept[0]
+            self._lapsed = self._lapsed or (s.card.explicit() and not kept[0].explicit())
+            return kept[0], ""
 
         self._bot._change_card(self._story.chat_id, fill, story_id=self._story.id)
         # 故事已經刪掉時只用在這一次
         self._card = kept[0] if kept else self._card.with_traits(traits)
         return self._card
+
+    def told(self) -> list[Beat]:
+        """製作時補上的外觀讓成人向不再作用時，要告訴玩家的話。成品收回了也要說：外觀已經存下來了。
+
+        要送出時才看現在的設定：製作期間又改回來的話就不用說。
+        """
+        s = self._bot.stories.get(self._story.id) if self._lapsed else None
+        return [sys(f"（成人向不再作用：{under_18(s.card.minors())}）")] if s and s.card.adult and not s.card.explicit() else []
 
     def check(self) -> None:
         if self._turn.cancelled or self.stale():
@@ -331,7 +343,7 @@ class Bot:
         if not text:
             raise Unheard("沒有聽到說話的內容，請再說一次或用打字")
         s = self.stories.active(chat_id)
-        return st.no_tags(to_traditional(text, s.card.names() if s else ()))
+        return no_tags(to_traditional(text, s.card.names() if s else ()))
 
     def respond(
         self,
@@ -358,14 +370,14 @@ class Bot:
         從這時起這句話就能被 /undo 中斷；/undo 也在這裡就中斷還沒有結果的那一輪。
         """
         turn = turn or Turn()
-        # 玩家打的字都從這裡進來，之後會放進各種提示詞：名字、指令的參數、故事裡說的話
+        # 玩家打的字會放進各種提示詞：名字、指令的參數、故事裡說的話。Picture 的 name 只用來找角色，不進提示詞
         if player:
-            player = replace(player, name=st.no_tags(player.name))
+            player = replace(player, name=no_tags(player.name))
         if isinstance(said, Voice):
             return self._voice(said, chat_id, emit, player, turn)
         if isinstance(said, Picture):
             return self._elsewhere(COMMANDS[said.command], chat_id) or self._picture(said, chat_id)
-        said = st.no_tags(said)
+        said = no_tags(said)
         cmd, arg = command_in(said)
         if cmd is None:
             return self._opened(chat_id, turn, lambda: self.chat(said, chat_id, emit, self.player_name(chat_id, player), turn))
@@ -460,7 +472,7 @@ class Bot:
             return [sys("請在 /new 後面描述想要的故事與角色，例如：\n/new 我是新來的騎士，傲嬌公主和她腹黑的宰相")]
         with self._locks[chat_id]:
             try:
-                card = Card.from_dict(st.create_card(self.llm, idea))
+                card = Card.from_dict(create_card(self.llm, idea))
             except Refused:
                 return [sys("抱歉，這個設定我沒辦法寫")]
             except Exception:
@@ -518,7 +530,7 @@ class Bot:
         if not s or not self.public_url.startswith("https://"):
             return {}
         files = s.card.avatars()
-        files.setdefault(st.NARRATOR, "")
+        files.setdefault(NARRATOR, "")
         if self.avatar_dir:
             files = {name: f or identicon(name, self.avatar_dir) for name, f in files.items()}
         return {name: f"{self.public_url}/avatars/{f}" for name, f in files.items() if f}
@@ -558,10 +570,8 @@ class Bot:
         """store 存好圖、回傳檔名；put 把它放進設定，回傳新的設定與接在成功訊息後面的話。"""
         if not folder:
             return f"伺服器沒有設定{label}目錄"
-        note = ""
 
-        def change(s: Story) -> Card | str:
-            nonlocal note
+        def change(s: Story) -> tuple[Card, str] | str:
             try:
                 filename = store(image, folder)
             except ImageTooLarge:
@@ -571,9 +581,9 @@ class Bot:
             except Exception:
                 return "無法讀取這張圖片，請改用 PNG、JPG 或 WebP"
             card, note = put(s.card, filename)
-            return card
+            return card, f"已更新「{name}」的{label}{note}"
 
-        return self._change_card(chat_id, change, name) or f"已更新「{name}」的{label}{note}"
+        return self._change_card(chat_id, change, name)
 
     def set_voice(self, chat_id: str, arg: str) -> str:
         """「角色 編號」或「角色 Fish 聲音 ID」；沒有參數時列出目前的聲音。"""
@@ -583,11 +593,13 @@ class Bot:
             s = self.stories.active(chat_id)
             return f"《{s.title}》的聲音\n{voice_menu(s.card)}" if s else NO_STORY
 
-        def change(s: Story) -> Card | str:
+        def change(s: Story) -> tuple[Card, str] | str:
             voice = find_voice(key)
-            return s.card.with_fields(name, voice=voice) if voice else f"沒有「{key}」這個聲音\n{voice_menu(s.card)}"
+            if not voice:
+                return f"沒有「{key}」這個聲音\n{voice_menu(s.card)}"
+            return s.card.with_fields(name, voice=voice), f"已更新「{name}」的聲音，下一次 /sound、/video 開始使用"
 
-        return self._change_card(chat_id, change, name) or f"已更新「{name}」的聲音，下一次 /sound、/video 開始使用"
+        return self._change_card(chat_id, change, name)
 
     def set_player_look(self, chat_id: str, wish: str) -> str:
         """玩家在影片裡的樣子（手、袖子、配件）；沒有參數時顯示目前的。"""
@@ -600,44 +612,34 @@ class Bot:
         studio = self.studio
         if not studio:
             return "這個 bot 沒有開啟影片功能（VIDEO_MODEL 沒有設定）"
-        looks: list[str] = []
 
-        def change(s: Story) -> Card | str:
+        def change(s: Story) -> tuple[Card, str] | str:
             try:
-                looks.append(studio.player_look(s.card, wish))
+                look = studio.player_look(s.card, wish)
             except MediaError as e:
                 return str(e)
-            return s.card.with_fields(PLAYER, look=looks[0])
+            return s.card.with_fields(PLAYER, look=look), f"已更新影片裡你的手與袖子，下一次 /video 開始使用：\n{look}"
 
-        return self._change_card(chat_id, change) or f"已更新影片裡你的手與袖子，下一次 /video 開始使用：\n{looks[0]}"
+        return self._change_card(chat_id, change)
 
     def add_npc(self, chat_id: str, idea: str) -> str:
         if not idea:
             return "請在 /addnpc 後面描述新角色，例如：\n/addnpc 神秘的流浪吟遊詩人，似乎認識公主"
-        npc: dict = {}
-        note = ""
 
-        def change(s: Story) -> Card | str:
-            nonlocal note
+        def change(s: Story) -> tuple[Card, str] | str:
             try:
-                made = st.create_npc(self.llm, s.card, s.summary, idea)
-                npc.update(made)
-                card = s.card.with_npc(made)
+                npc = create_npc(self.llm, s.card, s.summary, idea)
+                card = s.card.with_npc(npc)
             except Refused:
                 return "抱歉，這個角色我沒辦法寫"
+            except NameTaken as e:
+                return f"已經有叫「{e.name}」的角色了，換個構想試試"
             except Exception:
                 log.exception("create npc failed")
                 return "建立角色失敗，請稍後再試"
-            if npc["name"] in s.card.names():
-                return f"已經有叫「{npc['name']}」的角色了，換個構想試試"
-            if s.card.adult and not s.card.minors() and card.minors():
-                note = f"\n\n（成人向不再作用：{under_18(card)}）"
-            return card
+            return card, f"新角色加入：{npc['name']}\n{npc.get('appearance', '')}\n\n他會在合適的時機登場。"
 
-        return (
-            self._change_card(chat_id, change)
-            or f"新角色加入：{npc['name']}\n{npc.get('appearance', '')}\n\n他會在合適的時機登場。{note}"
-        )
+        return self._change_card(chat_id, change)
 
     def set_adult(self, chat_id: str, arg: str) -> str:
         """成人向只改故事的文字；沒有參數（或不是開、關）時顯示目前的。設定裡有未成年的故事開不了。"""
@@ -646,20 +648,26 @@ class Bot:
             s = self.stories.active(chat_id)
             return adult_status(s.card) if s else NO_STORY
 
-        def change(s: Story) -> Card | str:
-            if want and s.card.minors():
-                return f"這個故事不能開成人向：{under_18(s.card)}。成人向只給角色全是成年人的故事"
-            return replace(s.card, adult=want)
+        def change(s: Story) -> tuple[Card, str] | str:
+            try:
+                return s.card.with_adult(want), ADULT_ON if want else ADULT_OFF
+            except Underage as e:
+                return f"這個故事不能開成人向：{under_18(e.where)}。成人向只給角色全是成年人的故事"
 
-        return self._change_card(chat_id, change) or (ADULT_ON if want else ADULT_OFF)
+        return self._change_card(chat_id, change)
 
     def _change_card(
-        self, chat_id: str, change: Callable[[Story], Card | str], name: str | None = None, *, story_id: int | None = None
-    ) -> str | None:
-        """改故事設定的唯一一步，在這個聊天室的鎖裡。change 回傳新的設定，或給玩家看的原因（不改）。
+        self,
+        chat_id: str,
+        change: Callable[[Story], tuple[Card, str] | str],
+        name: str | None = None,
+        *,
+        story_id: int | None = None,
+    ) -> str:
+        """改故事設定的唯一一步，在這個聊天室的鎖裡。change 回傳（新的設定，改好後要告訴玩家的話），或不改的原因。
 
         改的是進行中的故事；給了 story_id 就改那一個，它可能已經不是進行中的。
-        name 是要改的角色，故事裡沒有就不呼叫 change。回傳給玩家看的原因；改好了是 None。
+        name 是要改的角色，故事裡沒有就不呼叫 change。回傳要告訴玩家的話：改好了的那句，或沒有改的原因。
         """
         with self._locks[chat_id]:
             s = self.stories.get(story_id) if story_id is not None else self.stories.active(chat_id)
@@ -667,11 +675,15 @@ class Bot:
                 return NO_STORY
             if name is not None and name not in s.card.names():
                 return unknown_character(name, s.card)
-            card = change(s)
-            if isinstance(card, str):
-                return card
+            changed = change(s)
+            if isinstance(changed, str):
+                return changed
+            card, said = changed
+            if card.adult and s.card.adult and s.card.explicit() != card.explicit():
+                # 新角色、照立繪寫的外貌、製作時補上的外觀……任何一種改動都可能讓設定寫著未成年，或不再寫著
+                said += f"\n\n（成人向不再作用：{under_18(card.minors())}）" if s.card.explicit() else "\n\n（成人向恢復作用）"
             self.stories.update_card(s.id, card)
-        return None
+        return said
 
     def player_name(self, chat_id: str, player: Player | None) -> str | None:
         if not player:
@@ -822,15 +834,16 @@ class Bot:
             command.check()
             media = make()
         except Cancelled:
-            return Reply([], Kind.CANCELLED)
+            return Reply(command.told(), Kind.CANCELLED)
         except MediaError as e:
-            return notice(f"（{e}）")
+            # 做到一半失敗時，已經補上的外觀還是存下來了
+            return Reply([sys(f"（{e}）"), *command.told()])
         with self._locks[chat_id]:
             if command.stale() or not turn.settle():
-                return Reply([], Kind.CANCELLED)
+                return Reply(command.told(), Kind.CANCELLED)
             if turn_id is not None:
                 turn.id = turn_id
-        return Reply([], Kind.MEDIA, turn, media)
+        return Reply(command.told(), Kind.MEDIA, turn, media)
 
     def _cast(self, chat_id: str) -> str:
         s = self.stories.active(chat_id)

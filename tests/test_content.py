@@ -11,8 +11,8 @@ from line_bot.app import create_app
 from line_bot.config import Settings
 from line_bot.content import Library
 from line_bot.memory import NullMemory
+from line_bot.script import Beat
 from line_bot.store import StoryStore
-from line_bot.story import Beat
 
 DESC = "[Character Description]\n名字：測試獅\n- 口頭禪：「呵呵呵」\n稱呼玩家為「弟弟」"
 

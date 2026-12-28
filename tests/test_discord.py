@@ -10,8 +10,8 @@ from support import make_bot as build_bot
 from line_bot.content import Character, Scenario
 from line_bot.discord_channel import MAX_TEXT, DiscordChannel
 from line_bot.memory import NullMemory
+from line_bot.script import Beat
 from line_bot.store import StoryStore
-from line_bot.story import Beat
 
 REPLY = "[旁白] 夜深了。\n[久遠] 「學弟。」\n[凜] 「哼。」"
 

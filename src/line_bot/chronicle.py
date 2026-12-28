@@ -5,7 +5,7 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import Executor, ThreadPoolExecutor
 
-from . import story as st
+from . import records
 from .llm import Message, Provider, Refused
 from .memory import LongTermMemory
 from .store import Story, StoryStore
@@ -147,11 +147,11 @@ class Chronicler:
 
     def _extract(self, s: Story, batch: list[tuple[int, Message]]) -> list[str]:
         first, msgs = batch[0][0], [m for _, m in batch]
-        known = self.memory.search(s.chat_id, s.id, st.transcript(msgs), limit=MEMORY_KNOWN)
+        known = self.memory.search(s.chat_id, s.id, records.transcript(msgs), limit=MEMORY_KNOWN)
         before = self.stories.before(s.id, first, MEMORY_LEAD_IN)
         key = (s.id, first)
         try:
-            facts = st.extract_facts(self.extractor, s.card, known, before, msgs)
+            facts = records.extract_facts(self.extractor, s.card, known, before, msgs)
         except Refused:
             # 同一段再送也是拒答
             log.warning("story %s：模型拒絕抽取第 %d 則起的對話，這段不進長期記憶", s.id, first)
@@ -173,7 +173,7 @@ class Chronicler:
             if not old:
                 return
             msgs = [m for _, m in old]
-            summary = st.summarize(self.llm, s.card, s.summary, msgs)
+            summary = records.summarize(self.llm, s.card, s.summary, msgs)
             if not summary:
                 return
             if self.stories.unsummarized(story_id)[: len(old)] != old:
@@ -186,7 +186,7 @@ class Chronicler:
     def _file_chapter(self, s: Story, msgs: list[Message]) -> None:
         for _ in range(CHAPTER_ATTEMPTS):
             try:
-                if chapter := st.chapter(self.llm, s.card, msgs).strip():
+                if chapter := records.chapter(self.llm, s.card, msgs).strip():
                     self.memory.add_chapter(s.chat_id, s.id, chapter)
                     return
             except Exception:

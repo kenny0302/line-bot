@@ -11,7 +11,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from enum import Enum
 from functools import partial
 from itertools import pairwise
@@ -20,7 +20,6 @@ from typing import Protocol
 
 import httpx
 
-from . import story as st
 from .appearance import Appearances, Keeper
 from .avatars import portrait_jpg
 from .card import Card, Traits
@@ -38,6 +37,7 @@ from .screenplay import (
     Stage,
     Storyboard,
 )
+from .script import NARRATOR, parse_script
 from .takes import Takes
 from .turn import Cancelled
 from .voices import NARRATOR_VOICE, VOICES, cast_voices
@@ -160,8 +160,8 @@ def _split(name: str, text: str) -> Iterator[Line]:
 
 def reading_lines(card: Card, reply: str) -> list[Line]:
     lines: list[Line] = []
-    for beat in st.parse_script(reply, card.names()):
-        if beat.speaker == st.NARRATOR:
+    for beat in parse_script(reply, card.names()):
+        if beat.speaker == NARRATOR:
             parts = [Line(None, _spoken(re.sub(r"[（）()]", "", beat.text)))]
         else:
             parts = _split(beat.speaker, beat.text)
@@ -393,7 +393,7 @@ class Studio:
             return Media(MediaKind.SOUND, self._service.speak(turns), "scene.mp3")
 
     def _direct(self, card: Card, recent: Sequence[Message], said: Sequence[Line]) -> list[Performance]:
-        return self._writer.performances(card, recent, [(line.speaker or st.NARRATOR, line.text) for line in said], [str(v) for v in VOICES])
+        return self._writer.performances(card, recent, [(line.speaker or NARRATOR, line.text) for line in said], [str(v) for v in VOICES])
 
     @staticmethod
     def _turn(p: Performance, voice: str) -> dict[str, str]:
@@ -445,10 +445,8 @@ class Studio:
             log.exception("join failed")
             raise MediaError("影片拍好了但沒有接起來，再打一次 /video 會直接用拍好的片段") from None
         if not stage and board.last:
-            # 這次沒有畫場景：記著上次的圖，下一支才認得這個房間。不記立繪，圖裡的人才會重畫
-            return attempt.finish(film, replace(board.end, picture=board.last.picture))
-        portraits_used = {name: path.name for name, path in files.items()}
-        return attempt.finish(film, replace(board.end, picture=stage.name if stage else "", portraits=portraits_used))
+            return attempt.finish(film, board.end.undrawn(board.last))
+        return attempt.finish(film, board.end.drawn(stage.name if stage else "", {name: path.name for name, path in files.items()}))
 
     def _rehearse(self, attempt: _Attempt, recent: Sequence[Message]) -> list[_Take]:
         """翻譯並錄好每一句對白；沒有人說話時是空的。"""
@@ -512,11 +510,7 @@ class Studio:
         earlier = self._stage_dir / last.picture if last else None
         if not (earlier and earlier.is_file()):
             earlier = None
-        elif last.portraits == {name: path.name for name, path in portraits.items()} and (last.place, last.spots, last.style) == (
-            board.start.place,
-            board.start.spots,
-            board.start.style,
-        ):
+        elif last.shows(board.start, {name: path.name for name, path in portraits.items()}):
             return earlier
         scene = board.establishing(bool(earlier))
         faces = {name: _reference(path) for name, path in portraits.items()}

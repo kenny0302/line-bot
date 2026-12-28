@@ -9,8 +9,8 @@ from discord import app_commands
 
 from .bot import Bot, Command, Picture, Player, Voice, menu, picture_command
 from .media import Media
+from .script import Beat
 from .session import ChannelSession
-from .story import Beat
 
 log = logging.getLogger(__name__)
 

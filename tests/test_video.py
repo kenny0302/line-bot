@@ -49,6 +49,7 @@ from line_bot.app import build_studio
 from line_bot.bot import NO_STORY, TAIWAN, Kind
 from line_bot.card import PLAYER
 from line_bot.config import Settings
+from line_bot.figures import Spot
 from line_bot.llm import Message, Refused
 from line_bot.media import Media, MediaError, MediaKind
 from line_bot.screenplay import FILM_SCHEMA, Stage
@@ -631,6 +632,32 @@ def test_filming_a_reply_again_starts_before_its_own_moves(filming):
     deliver(bot.respond("/video", "a"))
     deliver(bot.respond("/video", "a"))
     assert crew.starts() == [None, None]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda s, p: (replace(s, place="a garden"), p),
+        lambda s, p: (replace(s, spots=(replace(s.spots[0], position="on the right"),)), p),
+        lambda s, p: (replace(s, spots=(replace(s.spots[0], outfit="a red coat"),)), p),
+        lambda s, p: (replace(s, style="watercolor"), p),
+        lambda s, p: (s, {"公主": "new.jpg"}),
+    ],
+    ids=["place", "position", "outfit", "style", "portrait"],
+)
+def test_picture_of_a_stage_is_used_again_only_for_the_very_same_scene(change):
+    start = Stage("a throne room", (Spot("公主", "a princess", "on the left"),), style="anime")
+    last = start.drawn("room.jpg", {"公主": "old.jpg"})
+    assert (last.picture, last.portraits) == ("room.jpg", {"公主": "old.jpg"})
+    # 玩家換了衣服，圖裡沒有玩家，還是同一張
+    assert last.shows(replace(start, player_outfit="a cloak"), {"公主": "old.jpg"})
+    assert not last.shows(*change(start, {"公主": "old.jpg"}))
+
+
+def test_stage_that_was_not_drawn_keeps_the_room_but_not_the_portraits():
+    last = Stage("a throne room", (), "room.jpg", {"公主": "old.jpg"})
+    end = Stage("a throne room", (Spot("公主", "a princess", "by the door"),)).undrawn(last)
+    assert (end.picture, end.portraits, end.spots[0].position) == ("room.jpg", {}, "by the door")
 
 
 @pytest.mark.parametrize("command", ["/undo", "/retry", "/restart 確定"])
@@ -1424,6 +1451,15 @@ def wardrobe(tmp_path):
 
 def say(bot, text, chat="a"):
     return bot.respond(text, chat).beats[0].text
+
+
+def test_player_is_told_when_a_change_puts_adult_back_in_effect(wardrobe):
+    bot, _, _ = wardrobe
+    story = bot.stories.active("a")
+    bot.stories.update_card(story.id, replace(story.card, adult=True, user_look="the small hands of a teen"))
+    assert "沒有作用，因為玩家身分" in say(bot, "/adult")
+    assert say(bot, "/mylook 黑色皮手套").endswith("\n\n（成人向恢復作用）")
+    assert "成人向：開，" in say(bot, "/adult") and "成人向" not in say(bot, "/mylook 黑色皮手套")
 
 
 def test_player_changes_their_look_and_the_same_reply_is_filmed_again(wardrobe):

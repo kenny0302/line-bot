@@ -7,8 +7,11 @@ to_fold 會先要求把舊的併入提要，不會有對話兩邊都不在。
 import logging
 import math
 from collections.abc import Sequence
+from dataclasses import replace
 
+from . import records
 from . import story as st
+from .blocks import no_tags
 from .llm import Message
 from .store import Story
 
@@ -50,7 +53,8 @@ class ContextWindow:
                 # 只有前情提要一直整理失敗才會走到這裡
                 log.warning("story %s：放不下，這一輪少送最舊的 %d 則對話", story.id, len(recent) - len(kept))
                 break
-            kept.append(m)
+            # 部署這項防護之前存下的話，和模型自己寫過的回覆，都可能帶著 < >
+            kept.append(replace(m, text=str(no_tags(m.text))))
         history = [*reversed(kept), Message("user", st.with_memories(said, *_fit(memories, chapters, room)))]
         if history[0].role == "assistant":
             history.insert(0, Message("user", STORY_START))
@@ -74,8 +78,8 @@ class ContextWindow:
         old = backlog[: max(len(backlog) - max(retain, LAST_TURN), 0)]
         if self._budget is None or not old:
             return list(old)
-        fits = self._budget - estimate_tokens(st.summary_request(story.summary, []))
-        return list(old[: max(_count_within((estimate_tokens(st.transcript([m])) + 2 for _, m in old), fits), 1)])
+        fits = self._budget - estimate_tokens(records.summary_request(story.summary, []))
+        return list(old[: max(_count_within((estimate_tokens(records.transcript([m])) + 2 for _, m in old), fits), 1)])
 
 
 def _count_within(sizes, limit: float) -> int:

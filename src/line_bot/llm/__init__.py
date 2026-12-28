@@ -22,7 +22,7 @@ PICTURE_TIMEOUT = 60
 
 
 class Provider(Protocol):
-    """回傳模型寫的原文。簡轉繁要知道故事裡有哪些名字，由呼叫端處理（story.py、ReplyWriter）。"""
+    """回傳模型寫的原文。簡轉繁要知道故事裡有哪些名字，由呼叫的函式自己處理（card.py、records.py 的函式與 ReplyWriter）。"""
 
     # 輸入（system + 對話）可用的 token 數，已扣掉留給輸出的部分；None 表示不限
     input_budget: int | None

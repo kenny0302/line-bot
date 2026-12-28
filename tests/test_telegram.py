@@ -14,8 +14,8 @@ from line_bot import telegram_channel as tg
 from line_bot.config import Settings
 from line_bot.content import Character, Scenario
 from line_bot.memory import NullMemory
+from line_bot.script import Beat
 from line_bot.store import StoryStore
-from line_bot.story import Beat
 from line_bot.telegram_channel import (
     MAX_TEXT,
     Target,

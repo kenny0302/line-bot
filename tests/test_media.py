@@ -3,6 +3,7 @@
 import asyncio
 import io
 import threading
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -440,6 +441,10 @@ class FakeStudio:
 
     def __init__(self):
         self.hold, self.error, self.casting, self.count, self.kept = False, None, {}, 0, None
+        # 製作時照立繪寫下、要存進設定的外觀
+        self.traits = {}
+        # 存好之後、成品回來之前發生的事
+        self.after = None
         self.started, self.release = threading.Event(), threading.Event()
 
     def make(self, kind, recent, keep):
@@ -447,8 +452,12 @@ class FakeStudio:
         self.started.set()
         if self.hold:
             assert self.release.wait(5)
+        if self.traits:
+            self.kept = keep(self.traits)
         if self.casting:
             self.kept = keep(spoken(self.casting))
+        if self.after:
+            self.after()
         if self.error:
             raise self.error
         return Media(kind, recent[-1].text.encode(), "scene")
@@ -656,6 +665,50 @@ def test_deleting_the_command_while_it_is_made_cancels_only_the_picture(room):
 
     assert while_making(room, delete) == ["早安", "1上", "1下"]
     assert story(room.bot) == before
+
+
+def test_player_is_told_when_a_look_written_for_a_picture_takes_adult_out_of_effect(room):
+    told = "（成人向不再作用：公主的設定寫著未成年或中小學生）"
+    room.say("早安", "/adult 開")
+    # 外觀存下之後，同一次製作還會再存聲音
+    room.studio.traits, room.studio.casting = {"公主": {"look": "a girl in her late teens"}}, {"公主": "v1"}
+    assert room.say("/image")[-3:] == ["/image", "圖片<1上>", told]
+    # 之後沒有再變，就不再說
+    assert room.say("/image")[-2:] == ["/image", "圖片<1上>"]
+
+    def again():
+        room.bot.stories.update_card(room.bot.stories.active("c").id, replace(CARD, adult=True))
+
+    again()
+    room.studio.error = MediaError("畫不出來")
+    assert room.say("/image")[-3:] == ["/image", "（畫不出來）", told]
+    # 成品被收回了，外觀還是存下來了
+    again()
+    room.studio.error = Cancelled()
+    # 收回的那則 /image 不留在畫面上
+    assert room.say("/image")[-3:] == ["（畫不出來）", told, told]
+    # 製作期間設定又改回來：送出時已經不是這樣，就不說
+    again()
+    room.studio.error, room.studio.after = None, again
+    assert room.say("/image")[-2:] == ["/image", "圖片<1上>"]
+    # 做好的時候那段回覆已經不在了
+    again()
+    room.studio.after = lambda: room.bot.stories.delete_from(room.bot.stories.active("c").id, 1)
+    assert room.say("/image")[-3:] == ["/image", "圖片<1上>", told]
+
+
+def test_picture_still_arrives_when_what_goes_with_it_cannot_be_sent(room, monkeypatch):
+    room.say("早安", "/adult 開")
+    room.studio.traits = {"公主": {"look": "a girl in her late teens"}}
+    post = room.screen.post
+
+    async def flaky(text):
+        if text.startswith("（成人向"):
+            raise OSError("連線中斷")
+        return await post(text)
+
+    monkeypatch.setattr(room.screen, "post", flaky)
+    assert room.say("/image")[-2:] == ["/image", "圖片<1上>"]
 
 
 def test_voices_are_saved_without_undoing_changes_made_meanwhile(room):

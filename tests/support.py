@@ -2,7 +2,7 @@
 
 from concurrent.futures import Future
 
-from line_bot import story as st
+from line_bot import records
 from line_bot.bot import Bot, Player
 from line_bot.card import Card
 from line_bot.chronicle import Chronicler
@@ -115,7 +115,7 @@ class EchoFacts:
         self.prompts: list[str] = []
 
     def structured(self, system, prompt, schema):
-        assert schema is st.FACTS_SCHEMA
+        assert schema is records.FACTS_SCHEMA
         self.prompts.append(prompt)
         return {"facts": prompt.split("<新劇情>\n")[1].split("\n</新劇情>")[0].split("\n\n")}
 

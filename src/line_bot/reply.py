@@ -6,8 +6,9 @@ from itertools import zip_longest
 
 from .llm import Message, Provider, Refused
 from .memory import LongTermMemory
+from .script import CONTINUE, Beat, parse_script
 from .store import Story
-from .story import CONTINUE, Beat, parse_script, proper_names
+from .story import proper_names
 from .turn import Cancelled, Turn
 from .window import ContextWindow
 from .zh import traditional_stream

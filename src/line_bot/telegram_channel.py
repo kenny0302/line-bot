@@ -14,8 +14,8 @@ import httpx
 
 from .bot import Bot, Picture, Player, Voice, menu, picture_command
 from .media import Media, MediaKind
+from .script import Beat
 from .session import ChannelSession
-from .story import Beat
 
 log = logging.getLogger(__name__)
 # httpx 在 INFO 會把完整網址寫進日誌，而網址裡有 bot token

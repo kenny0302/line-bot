@@ -5,6 +5,7 @@ import re
 import pytest
 from support import DeferredExecutor, ManualTimers, Streams, make_bot
 
+from line_bot import records
 from line_bot import story as st
 from line_bot.card import Card
 from line_bot.llm import Message
@@ -96,7 +97,7 @@ def test_a_large_backlog_is_folded_in_requests_that_fit():
     budget = SYSTEM + 1000
     w, backlog, done = ContextWindow(10, budget), rows(turns(60)), 0
     while batch := w.to_fold(STORY, backlog[done:]):
-        assert len(st.summary_request("", [m for _, m in batch])) <= budget
+        assert len(records.summary_request("", [m for _, m in batch])) <= budget
         assert batch[0][0] == done + 1
         done = batch[-1][0]
     assert 100 < done < len(backlog)
@@ -112,11 +113,11 @@ class Recorder(Streams):
     def chat(self, system, history):
         text = system + "".join(texts(history))
         self.requests.append(len(text))
-        if system == st.SUMMARY_SYSTEM:
+        if system == records.SUMMARY_SYSTEM:
             if self.fail:
                 raise ConnectionError("busy")
             return "".join(sorted(set(re.findall(r"#\d\d\d", text))))
-        if system == st.CHAPTER_SYSTEM:
+        if system == records.CHAPTER_SYSTEM:
             return "章" * 400
         self.sent.append(text)
         return "[公主] " + "話" * self.reply
@@ -182,7 +183,7 @@ def test_chapter_is_tried_again_once(tmp_path):
         chapters = 0
 
         def chat(self, system, history):
-            if system == st.CHAPTER_SYSTEM:
+            if system == records.CHAPTER_SYSTEM:
                 self.chapters += 1
                 if self.chapters == 1:
                     raise ConnectionError("busy")

@@ -5,11 +5,11 @@ from support import make_bot
 
 from line_bot import story as st
 from line_bot.bot import Player
-from line_bot.card import Card
+from line_bot.card import Card, create_card, create_npc
 from line_bot.llm import Message
 from line_bot.memory import NullMemory
+from line_bot.script import Beat
 from line_bot.store import StoryStore
-from line_bot.story import Beat
 from line_bot.zh import to_traditional, traditional_stream
 
 
@@ -95,21 +95,21 @@ def test_background_work_keeps_names(tmp_path):
 
 def test_new_cards_keep_names_written_in_traditional():
     raw = {**card("阿岳", "余安"), "world": "王城裡的人都知道這個秘密" * 5, "opening_scene": "[阿岳] 「余安，開门。」"}
-    made = st.create_card(LLM("", raw), "x")
+    made = create_card(LLM("", raw), "x")
     assert [n["name"] for n in made["cast"]] == ["阿岳", "余安"]
     assert made["opening_scene"] == "[阿岳] 「余安，開門。」"
 
 
 def test_new_cards_written_in_simplified_are_converted():
     raw = {**card("叶秋"), "opening_scene": "[叶秋] 「开门，这里没有别人。」"}
-    made = st.create_card(LLM("", raw), "x")
+    made = create_card(LLM("", raw), "x")
     assert made["cast"][0]["name"] == "葉秋"
     assert made["opening_scene"] == "[葉秋] 「開門，這裡沒有別人。」"
 
 
 def test_new_characters_keep_their_own_and_the_casts_names():
     raw = {"name": "范閒", "background": "在王城長大，熟悉每一條巷子與每一個守衛的習慣" * 3, "relationships": "阿岳的师父"}
-    made = st.create_npc(LLM("", raw), Card.from_dict(card("阿岳")), "", "x")
+    made = create_npc(LLM("", raw), Card.from_dict(card("阿岳")), "", "x")
     assert made["name"] == "范閒" and made["relationships"] == "阿岳的師父"
 
 

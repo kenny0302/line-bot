@@ -12,7 +12,7 @@ from typing import Any, Protocol
 
 from .bot import Bot, Job, Kind, Picture, Player, Reply, Voice
 from .media import Media
-from .story import Beat
+from .script import Beat
 from .turn import Turn
 from .turn_queue import TurnQueue
 
@@ -127,6 +127,8 @@ class ChannelSession[Place]:
             match reply.kind:
                 case Kind.CANCELLED:
                     await self._withdraw(place, shown)
+                    # 收回之後還要讓玩家知道的事（例如製作時存下的外觀讓成人向不再作用）
+                    await self.platform.send(place, reply.beats)
                 case Kind.FAILED:
                     # 這輪沒有記錄：串流中已送出的半截段落也收回，畫面才和故事一致
                     half, shown.reply = shown.reply, []
@@ -169,9 +171,12 @@ class ChannelSession[Place]:
             # 這則訊息是「/retry」這類指令，不是玩家在故事裡說的話
             shown.said = None
         try:
-            await self.platform.send(place, reply.beats, shown.reply)
-            if reply.media:
-                await self._send_media(place, reply.media, shown.reply)
+            try:
+                if reply.media:
+                    await self._send_media(place, reply.media, shown.reply)
+            finally:
+                # 成品和附帶的話各送各的：一邊送不出去，另一邊還是要到
+                await self.platform.send(place, reply.beats, shown.reply)
         finally:
             # 還在送的時候就被收回或取代了：之後才送出的也要收回
             if shown.withdrawn:
