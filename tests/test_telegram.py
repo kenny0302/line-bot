@@ -1,9 +1,8 @@
 import asyncio
 import logging
-import socket
-import struct
 import traceback
 
+import httpcore
 import httpx
 import pytest
 from media_support import jpg
@@ -358,55 +357,59 @@ def test_api_returns_result_and_retries_after_flood_limit(monkeypatch):
 
 
 class LocalTelegram(httpx.AsyncHTTPTransport):
-    """把請求轉到本機真的 socket server：逾時、分塊寫入、斷線的行為只有真的連線才測得到。
+    """只換掉 socket 那一層：分塊寫入、逾時、斷線後怎麼處理，走的都是 httpx 真正的流程。
 
+    不連真的 socket：對方還沒讀的資料，系統會先收下多少由電腦決定（量過超過 200 MB 的），
+    全部收下時傳到一半斷線也算傳完，測試就看電腦過不過。
     plan 是各次連線怎麼收檔案；received 記下完整收到的內容。"""
 
     def __init__(self, *plan):
         super().__init__()
         self.plan, self.connections, self.received = plan, 0, []
-        # 存在這裡：只有 coroutine 自己引用時會被回收，連線跟著關掉，測到的就不是卡住
-        self.forever = asyncio.Event()
+        self._pool = httpcore.AsyncConnectionPool(network_backend=self)
 
-    async def handle_async_request(self, request):
-        host, port = self.server.sockets[0].getsockname()
-        request.url = request.url.copy_with(scheme="http", host=host, port=port)
-        return await super().handle_async_request(request)
-
-    async def serve(self, reader, writer):
+    async def connect_tcp(self, *args, **kwargs):
         step = self.plan[min(self.connections, len(self.plan) - 1)]
         self.connections += 1
-        try:
-            head = await reader.readuntil(b"\r\n\r\n")
-            size = next(int(line.split(b":")[1]) for line in head.lower().split(b"\r\n") if line.startswith(b"content-length"))
-            if step == "stalls":
-                await self.forever.wait()
-            if step == "breaks off halfway":
-                await reader.readexactly(size // 10)
-                return self.reset(writer)
-            body = b""
-            while len(body) < size:
-                body += await reader.read(65536)
-                if step == "slow":
-                    await asyncio.sleep(0.01)
-            self.received.append(body)
-            if step == "breaks off before answering":
-                return self.reset(writer)
-            answer = b'{"ok": true, "result": {"message_id": 1}}'
-            writer.write(b"HTTP/1.1 200 OK\r\ncontent-length: %d\r\nconnection: close\r\n\r\n" % len(answer) + answer)
-            await writer.drain()
-        except (ConnectionError, asyncio.IncompleteReadError):
-            pass
-        finally:
-            writer.close()
-
-    def reset(self, writer):
-        writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-        writer.transport.abort()
+        return Connection(step, self.received)
 
 
-# 比作業系統的 socket 緩衝區大，寫入才會等對方收
+class Connection(httpcore.AsyncNetworkStream):
+    def __init__(self, step, received):
+        self.step, self.received, self.written = step, received, bytearray()
+
+    async def start_tls(self, *args, **kwargs):
+        return self
+
+    async def write(self, buffer, timeout=None):
+        # 逾時算的是這一次寫入，所以慢的時候一次寫多少才是關鍵
+        if self.step == "slow" and len(buffer) / SLOW_SPEED > timeout:
+            raise httpcore.WriteTimeout
+        self.written += buffer
+        if len(self.written) > len(SOUND) // 2:
+            if self.step == "stalls":
+                await asyncio.sleep(timeout)
+                raise httpcore.WriteTimeout
+            if self.step == "breaks off halfway":
+                raise httpcore.WriteError
+
+    async def read(self, max_bytes, timeout=None):
+        # 寫入失敗後 httpcore 仍會試著讀回答
+        if self.step == "breaks off halfway":
+            raise httpcore.ReadError
+        self.received.append(bytes(self.written))
+        if self.step == "breaks off before answering":
+            raise httpcore.ReadError
+        answer = b'{"ok": true, "result": {"message_id": 1}}'
+        return b"HTTP/1.1 200 OK\r\ncontent-length: %d\r\nconnection: close\r\n\r\n" % len(answer) + answer
+
+    async def aclose(self):
+        pass
+
+
 SOUND = b"mp3" * 3_000_000
+# 每秒幾 bytes：整個檔案要 9 秒，超過 post 設的寫入逾時；分塊寫時每塊都來得及
+SLOW_SPEED = 1_000_000
 
 
 def post(monkeypatch, *plan):
@@ -418,7 +421,6 @@ def post(monkeypatch, *plan):
 
     async def run():
         local = LocalTelegram(*plan)
-        local.server = await asyncio.start_server(local.serve, "127.0.0.1", 0, limit=65536)
         api = TelegramAPI("123:SECRET", transport=local)
         try:
             sending = api.call("sendVoice", files={"voice": ("scene.mp3", SOUND)}, chat_id=1)
@@ -427,7 +429,6 @@ def post(monkeypatch, *plan):
             return e, local, slept
         finally:
             await api.close()
-            local.server.close()
 
     monkeypatch.setattr(tg, "_sleep", fake_sleep)
     monkeypatch.setattr(tg, "WRITE_TIMEOUT", 0.5)
