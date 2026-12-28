@@ -65,6 +65,13 @@ def test_library_loads_scenarios_and_avatars(lib, tmp_path):
         assert im.format == "PNG" and im.size == (256, 256)
 
 
+def test_scenario_file_starts_as_adult_only_when_it_says_true(content, tmp_path):
+    for name, adult in (("grown", True), ("quoted", "true")):
+        write(content / "scenarios" / f"{name}.yaml", {"title": name, "cast": ["cat"], "adult": adult, "opening": "[黑貓] 「喵。」"})
+    lib = Library.load(content, tmp_path / "avatars", tmp_path / "portraits")
+    assert [lib.find(key).to_card().adult for key in ("grown", "quoted", "duo")] == [True, False, False]
+
+
 @pytest.fixture
 def bot(lib, tmp_path):
     return build_bot(FakeLLM(), StoryStore(tmp_path / "s.db"), NullMemory(),

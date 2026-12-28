@@ -50,6 +50,13 @@ NO_UNDO = "沒有可以收回的對話：開場白、以及已經整理進前情
 NO_REPLY = "還沒有可以做成圖片、語音或影片的回覆"
 # /restart 會刪資料，要明確輸入其中一個字才執行
 RESTART_WORDS = ("確定", "confirm", "yes")
+ADULT_WORDS = {"開": True, "開啟": True, "on": True, "關": False, "關閉": False, "off": False}
+ADULT_ON = (
+    "已開啟成人向：之後的親密場面會直接寫出來。\n"
+    "只影響故事的文字：/image、/video 照樣畫成適合所有年齡的畫面；這類段落請不要用 /sound，語音服務的條款不允許。\n"
+    "「/adult 關」改回含蓄的寫法"
+)
+ADULT_OFF = "已關閉成人向：之後的親密場面會含蓄帶過"
 
 MAX_PLAYER_NAME = 20
 
@@ -204,6 +211,18 @@ def last_turn(rows: list[tuple[int, Message]]) -> tuple[tuple[int, Message], tup
     return rows[-2], rows[-1]
 
 
+def under_18(card: Card) -> str:
+    return f"{'、'.join(card.minors())}的設定寫著未成年或中小學生"
+
+
+def adult_status(card: Card) -> str:
+    if not card.adult:
+        return "成人向：關，親密場面會含蓄帶過。\n「/adult 開」開啟：只影響故事的文字，角色必須都是成年人"
+    if card.minors():
+        return f"成人向：開著，但沒有作用，因為{under_18(card)}"
+    return "成人向：開，親密場面會直接寫出來。\n「/adult 關」關閉"
+
+
 def unknown_character(name: str, card: Card) -> str:
     return f"這個故事沒有「{name}」，目前角色：{'、'.join(card.names())}"
 
@@ -312,7 +331,7 @@ class Bot:
         if not text:
             raise Unheard("沒有聽到說話的內容，請再說一次或用打字")
         s = self.stories.active(chat_id)
-        return to_traditional(text, s.card.names() if s else ())
+        return st.no_tags(to_traditional(text, s.card.names() if s else ()))
 
     def respond(
         self,
@@ -339,10 +358,14 @@ class Bot:
         從這時起這句話就能被 /undo 中斷；/undo 也在這裡就中斷還沒有結果的那一輪。
         """
         turn = turn or Turn()
+        # 玩家打的字都從這裡進來，之後會放進各種提示詞：名字、指令的參數、故事裡說的話
+        if player:
+            player = replace(player, name=st.no_tags(player.name))
         if isinstance(said, Voice):
             return self._voice(said, chat_id, emit, player, turn)
         if isinstance(said, Picture):
             return self._elsewhere(COMMANDS[said.command], chat_id) or self._picture(said, chat_id)
+        said = st.no_tags(said)
         cmd, arg = command_in(said)
         if cmd is None:
             return self._opened(chat_id, turn, lambda: self.chat(said, chat_id, emit, self.player_name(chat_id, player), turn))
@@ -443,7 +466,8 @@ class Bot:
             except Exception:
                 log.exception("create card failed")
                 return [sys("建立故事失敗，請稍後再試")]
-            card = replace(card, title=card.title or "未命名")
+            # 成人向只由玩家用 /adult 開，模型寫的不算
+            card = replace(card, title=card.title or "未命名", adult=False)
             self.stories.start(chat_id, card)
         return [sys(card.intro("開始")), *card.opening_beats()]
 
@@ -591,8 +615,10 @@ class Bot:
         if not idea:
             return "請在 /addnpc 後面描述新角色，例如：\n/addnpc 神秘的流浪吟遊詩人，似乎認識公主"
         npc: dict = {}
+        note = ""
 
         def change(s: Story) -> Card | str:
+            nonlocal note
             try:
                 made = st.create_npc(self.llm, s.card, s.summary, idea)
                 npc.update(made)
@@ -604,9 +630,28 @@ class Bot:
                 return "建立角色失敗，請稍後再試"
             if npc["name"] in s.card.names():
                 return f"已經有叫「{npc['name']}」的角色了，換個構想試試"
+            if s.card.adult and not s.card.minors() and card.minors():
+                note = f"\n\n（成人向不再作用：{under_18(card)}）"
             return card
 
-        return self._change_card(chat_id, change) or f"新角色加入：{npc['name']}\n{npc.get('appearance', '')}\n\n他會在合適的時機登場。"
+        return (
+            self._change_card(chat_id, change)
+            or f"新角色加入：{npc['name']}\n{npc.get('appearance', '')}\n\n他會在合適的時機登場。{note}"
+        )
+
+    def set_adult(self, chat_id: str, arg: str) -> str:
+        """成人向只改故事的文字；沒有參數（或不是開、關）時顯示目前的。設定裡有未成年的故事開不了。"""
+        want = ADULT_WORDS.get(arg.lower())
+        if want is None:
+            s = self.stories.active(chat_id)
+            return adult_status(s.card) if s else NO_STORY
+
+        def change(s: Story) -> Card | str:
+            if want and s.card.minors():
+                return f"這個故事不能開成人向：{under_18(s.card)}。成人向只給角色全是成年人的故事"
+            return replace(s.card, adult=want)
+
+        return self._change_card(chat_id, change) or (ADULT_ON if want else ADULT_OFF)
 
     def _change_card(
         self, chat_id: str, change: Callable[[Story], Card | str], name: str | None = None, *, story_id: int | None = None
@@ -969,6 +1014,15 @@ COMMANDS: dict[str, Command] = {
             "設定你在這個頻道故事裡的名字（重設：改回原本的顯示名稱）",
             "設定你在這個頻道故事裡的名字（/name 重設 改回原本的顯示名稱）",
             arg="名字",
+            views=_without_arg,
+        ),
+        Command(
+            "adult",
+            lambda b, r: notice(b.set_adult(r.chat_id, r.arg)),
+            "查看或切換成人向（只影響故事的文字）",
+            "成人向：「/adult 開」之後親密場面會直接寫出來，「/adult 關」改回含蓄；只影響文字，角色必須都是成年人",
+            arg="開或關",
+            arg_optional=True,
             views=_without_arg,
         ),
         Command("help", lambda b, r: notice(HELP_TEXT), "指令說明", aliases=("help", "說明", "/start"), views=_always),

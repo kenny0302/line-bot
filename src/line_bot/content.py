@@ -49,6 +49,7 @@ class Scenario:
     user_role: str = ""
     opening: str = ""  # 劇本格式，已標好 [角色名]
     user_look: str = ""  # 影片裡看得到的玩家，固定的英文
+    adult: bool = False  # 成人向：故事的文字直接寫出親密場面
 
     def to_card(self) -> Card:
         return Card(
@@ -58,6 +59,7 @@ class Scenario:
             cast=tuple(c.to_npc() for c in self.cast),
             opening_scene=self.opening,
             user_look=self.user_look,
+            adult=self.adult,
         )
 
 
@@ -132,6 +134,7 @@ class Library:
                         user_role=_text(raw.get("user_role")),
                         opening=_text(raw.get("opening")) or _with_tag(cast[0].name, cast[0].opening),
                         user_look=_text(raw.get("user_look")),
+                        adult=raw.get("adult") is True,
                     )
                 )
             except KeyError as e:

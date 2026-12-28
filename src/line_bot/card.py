@@ -2,9 +2,20 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 
 from .story import NPC_FIELDS, STORY_FIELDS, Beat, parse_script
+
+# 寫著未滿 18 歲、中小學生或孩童外表的字樣。寧可多算：「十二歲時」這類回憶、「大三歲」這類年齡差不算，其餘照字面
+_PAST = r"(?!時|那年|的時候|起|以前|之前)"
+_UNDER_18 = re.compile(
+    r"未成年|蘿莉|正太|幼女|女童|男童"
+    r"|(?:小學|國小|國中|初中|高中|中學)(?:生|部|[一二三四五六]年級)"
+    r"|[國初高][一二三](?:學生|生)"
+    rf"|(?<![\d大小差長])(?:1[0-7]|[1-9])\s*歲{_PAST}"
+    rf"|(?<![一二三四五六七八九十百千萬兩大小差長])(?:十[一二三四五六七]|[一二三四五六七八九十])歲{_PAST}"
+)
 
 # 角色名 → 要補上的 voice、look、portrait；PLAYER 是玩家，只有 look
 type Traits = dict[str, dict[str, str]]
@@ -56,6 +67,8 @@ class Card:
     opening_scene: str
     # 影片裡看得到的玩家（手、袖子、配件）：一句固定的英文；空字串表示還沒寫
     user_look: str = ""
+    # 成人向：故事的文字直接寫出親密場面。只有 story.system_prompt 讀它，圖片、影片、語音都不看
+    adult: bool = False
 
     def __post_init__(self):
         # LLM 不一定照 schema 回覆；沒有名字的角色會讓之後每個用到名字的地方出錯
@@ -80,6 +93,7 @@ class Card:
             cast=cast,
             opening_scene=card.get("opening_scene", ""),
             user_look=card.get("user_look", ""),
+            adult=card.get("adult") is True,
         )
 
     def to_dict(self) -> dict:
@@ -90,7 +104,13 @@ class Card:
             "cast": list(self.cast),
             "opening_scene": self.opening_scene,
             "user_look": self.user_look,
+            "adult": self.adult,
         }
+
+    def minors(self) -> list[str]:
+        """設定寫著未成年的地方：角色名，或「世界觀」「玩家身分」。有任何一處，成人向就不作用。"""
+        parts = {"世界觀": self.world, "玩家身分": self.user_role} | {npc["name"]: render_npc(npc) for npc in self.cast}
+        return [where for where, text in parts.items() if _UNDER_18.search(text)]
 
     def names(self) -> list[str]:
         return [npc["name"] for npc in self.cast]
