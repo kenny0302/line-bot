@@ -269,9 +269,6 @@ def test_simplified_description_is_shown_in_traditional(room):
     assert "黑色短髮，穿著紅色大衣，戴著眼鏡。" in bot.set_portrait("c", "公主", jpg())
 
 
-# --- 把圖交給模型 ---
-
-
 @pytest.mark.parametrize("picky", [False, True], ids=["schema", "no-schema-support"])
 def test_openai_compatible_request_carries_the_picture(picky):
     import openai

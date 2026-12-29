@@ -54,7 +54,6 @@ BREATH = 1.0
 LINE_CHARS = 40
 # 一支影片最長幾秒：再長檔案會塞不進 Discord，費用也會失控
 FILM_SECONDS = 150
-# 同時拍幾段
 SHOTS_AT_ONCE = 3
 
 

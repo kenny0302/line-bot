@@ -120,7 +120,7 @@ def test_restart_leaves_other_stories_alone(tmp_path):
     b.respond("早安", "c")
     first = b.stories.active("c")
     b.respond("/play s", "c")  # 同一個聊天的第二個故事
-    b.respond("/play s", "other")  # 別的聊天
+    b.respond("/play s", "other")
 
     b.respond("/restart 確定", "c")
 

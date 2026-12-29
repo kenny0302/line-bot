@@ -78,9 +78,6 @@ def in_thread(fn):
     return result
 
 
-# --- 故事 ---
-
-
 def test_undo_goes_back_one_turn_at_a_time(tmp_path):
     bot = make(tmp_path)
     bot.respond("早安", "c")
@@ -171,9 +168,6 @@ def test_undo_after_a_failed_message_does_not_touch_the_turn_before_it(tmp_path)
     assert saved(bot) == []
 
 
-# --- 背景整理 ---
-
-
 def test_facts_from_an_undone_turn_are_forgotten_and_the_rest_relearned(tmp_path):
     memory, queue = SourcedMemory(), DeferredExecutor()
     bot = make(tmp_path, memory=memory, executor=queue)
@@ -237,9 +231,6 @@ def test_summary_is_redone_when_its_turns_were_undone_meanwhile(tmp_path):
     bot.chronicler._fold(bot.stories.active("c").id)
     assert "第3句" in prompts[0]
     assert bot.stories.active("c").summary == "" and saved(bot)[0] == "第0句"
-
-
-# --- 畫面 ---
 
 
 class Table:

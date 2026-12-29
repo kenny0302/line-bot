@@ -64,7 +64,6 @@ MAX_PLAYER_NAME = 20
 # 玩家的語音訊息最長幾秒、檔案最大多少：音檔整個放進記憶體再送出去轉文字
 MAX_VOICE_SECONDS = 120
 MAX_VOICE_BYTES = 5_000_000
-# /avatar、/portrait 附圖的檔案大小上限
 MAX_PICTURE_BYTES = 8 * 1024 * 1024
 PORTRAIT_NOTE = "\n圖會傳給模型的廠商，請不要用真人照片"
 # 語音訊息的 content type → 轉文字服務的格式名稱。Telegram 與 Discord 的語音訊息都是 ogg
@@ -139,7 +138,6 @@ Offload = Callable[[Callable[[], Any]], Awaitable[Any]]
 
 
 def platform_of(chat_id: str) -> str:
-    # chat_id 的前綴就是平台：discord:123、telegram:456
     return chat_id.partition(":")[0]
 
 
@@ -163,7 +161,6 @@ class Command:
     menu: str | None = None
     help: str | None = None
     arg: str | None = None
-    # 參數可以不填，例如 /play 不帶編號會列出劇本
     arg_optional: bool = False
     aliases: tuple[str, ...] = ()
     # 只在這些平台有效；None 表示全部。handler 為 None 的是要附圖的指令，參數是角色名，由 Bot._picture 處理

@@ -18,11 +18,9 @@ TIMEOUT = 300
 EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}
 # 影片模型一段最多拍幾秒（整數）
 LONGEST_CLIP = 15
-# 影片做好之前每隔幾秒問一次、最多等多久
 POLL_SECONDS = 5
 VIDEO_PATIENCE = 600
 DOWNLOAD_ATTEMPTS = 3
-# 玩家說的是中文
 HEARD_LANGUAGE = "zh"
 # Fish 的轉寫結果夾著說話人與語氣的標記，例如 <|speaker:0|>、[语气平静]
 _MARKS = re.compile(r"<\|[^|>]*\|>|\[[^\[\]]*\]")

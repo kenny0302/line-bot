@@ -639,7 +639,6 @@ def test_name_command_overrides_per_channel(llm, mem, db):
     assert "叫你「阿明」" in b.respond("/name 阿明", "c", player=me).beats[0].text
     b.respond("早安", "c", player=me)
     assert texts(llm.history)[-1] == "阿明：早安"
-    # 別的頻道不受影響
     assert "叫「Kenny」" in b.respond("/name", "other", player=me).beats[0].text
     # 重啟後仍記得
     b2 = make_bot(llm, mem, db)

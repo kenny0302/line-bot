@@ -49,7 +49,6 @@ class Platform[Place](Protocol):
     def typing(self, place: Place) -> AbstractAsyncContextManager: ...
 
 
-# 記住最近幾輪在畫面上的訊息
 SHOWN_TURNS = 200
 
 

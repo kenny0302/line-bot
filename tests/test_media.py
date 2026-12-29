@@ -304,8 +304,6 @@ def test_refused_scene_is_not_written_again():
     assert len(director.prompts) == 1
 
 
-# --- 固定的外觀與立繪 ---
-
 NEW_CAST = cast(*({"name": n, "description": "x"} for n in ("久遠", "凜")))
 BOTH_SCENE = PLACE | {"people": [person(2, "on the left."), person(1, "on the right"), person(0, "behind", "An old man")]}
 
@@ -431,9 +429,6 @@ def test_command_taken_back_before_paying_costs_nothing(make, writer):
     with pytest.raises(Cancelled):
         make(studio(service, Director(writer)), OWNED, RECENT, Kept(OWNED, cancel_at=1))
     assert service.requests == []
-
-
-# --- 指令 ---
 
 
 class FakeStudio:
@@ -807,9 +802,6 @@ def test_without_a_story_a_reply_or_a_studio(tmp_path, fake):
     assert reply.kind is Kind.NOTICE and "沒有開啟" in reply.beats[0].text
 
 
-# --- 平台 ---
-
-
 def test_telegram_uploads_photo_and_voice_to_the_topic():
     seen = []
 
@@ -1043,9 +1035,6 @@ def test_picture_goes_to_the_story_that_was_open_when_it_was_sent(tmp_path):
     asyncio.run(run())
     assert list(dc.bot.stories.get(before.id).card.portraits()) == ["公主"]
     assert dc.bot.stories.active("discord:42").id != before.id
-
-
-# --- 設定 ---
 
 
 def test_media_is_off_by_default(env):

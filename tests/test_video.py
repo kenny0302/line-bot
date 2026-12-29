@@ -897,9 +897,6 @@ def test_refused_storyboard_is_not_written_again():
     assert len(director.prompts) == 2
 
 
-# --- 中途失敗後接著拍 ---
-
-
 class Flaky(Service):
     """第 broken 次送出的影片請求失敗。"""
 
@@ -1122,9 +1119,6 @@ def test_leftovers_of_another_version_are_made_again():
     assert len(director.prompts) == 2 and service.steps() == ["videos", "videos/j1", "videos/j1/content"]
 
 
-# --- 指令與每日上限 ---
-
-
 @pytest.fixture
 def filming(tmp_path):
     """開著兩個故事的 bot，每天最多 2 支。改 service.responses 決定服務怎麼回應。"""
@@ -1343,9 +1337,6 @@ def test_broken_recording_is_told_to_the_player_and_costs_nothing(filming, fast)
     assert set(service.steps()) == {"audio/speech"}
     fast.setattr(media, "speech_seconds", lambda speech: 3.0)
     assert deliver(bot.respond("/video", "a")).media and deliver(bot.respond("/video", "a")).media
-
-
-# --- 設定 ---
 
 
 @pytest.fixture

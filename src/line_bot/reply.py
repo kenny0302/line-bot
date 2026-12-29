@@ -15,7 +15,6 @@ from .zh import traditional_stream
 
 log = logging.getLogger(__name__)
 
-# 每輪附上的相關記憶條數、章節紀錄則數
 MEMORY_LIMIT = 12
 CHAPTER_LIMIT = 2
 # 搜尋記憶時附上上一段回覆結尾的字數

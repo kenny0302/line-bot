@@ -337,8 +337,6 @@ def test_thinking_still_gives_the_reader_a_chance_to_stop():
     assert list(without_thinking(["", "<think>", "嗯", "</think>好"])) == ["", "", "", "好"]
 
 
-# --- 備援模型 ---
-
 FREE, PAID = "glm:free", "glm"
 
 
@@ -370,7 +368,6 @@ def test_fallback_answers_at_once_only_when_the_main_model_is_unavailable(status
     p._client, sent = fake_client(answer)
     with caplog.at_level("INFO", logger="line_bot.llm.openai_compat"):
         assert p.chat("sys", [Message("user", "hi")]) == PAID
-    # 用了要付費的模型，log 看得出來
     assert f"這次改用 {PAID}" in caplog.text
     # 下一次仍先用主模型
     assert p.chat("sys", [Message("user", "hi")]) == FREE

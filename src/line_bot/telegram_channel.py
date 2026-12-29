@@ -309,8 +309,6 @@ class TelegramChannel:
         picture = Picture(command, name, (image or {}).get("file_size"), fetch)
         await self.session.handle(target, picture, Player(str(user["id"]), display_name(user)))
 
-    # --- Platform：給 ChannelSession 用 ---
-
     def chat_id(self, target: Target) -> str:
         return target.cid
 
@@ -318,7 +316,6 @@ class TelegramChannel:
         return target.private
 
     def permitted(self, target: Target, player: Player) -> bool:
-        # 有設定時只有名單內的 Telegram 使用者 ID 能用；空的表示不限制
         return not self.allowed_users or int(player.id) in self.allowed_users
 
     @asynccontextmanager

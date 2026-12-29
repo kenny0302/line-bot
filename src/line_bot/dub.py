@@ -205,7 +205,6 @@ def _subtitles(takes: list[Span], texts: Sequence[str], cues: list[Cue], length:
     for (begin, end), text in zip(takes, texts, strict=True):
         parts = split_text(text, SUBTITLE) or [text]
         total, at = sum(map(len, parts)), begin
-        # 說完再停一下才消失
         stop = min(_when(cues, end, ending=True) + LINGER, length)
         for part in parts:
             shown.append((part, _when(cues, at), stop))

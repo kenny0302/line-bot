@@ -629,9 +629,6 @@ def test_settings_require_a_platform_token(monkeypatch):
         Settings.from_env()
 
 
-# --- /retry：重新生成並收回上一段回覆 ---
-
-
 async def chat_once(ch, api, text="早安"):
     """送一句話，回傳這輪 bot 送出的訊息 id。"""
     before = api.last_id

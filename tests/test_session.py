@@ -111,8 +111,6 @@ def test_notices_do_not_change_what_retry_takes_back(play):
     assert play("/retry") == [help_text, "2上", "2下"]
 
 
-# --- 排隊 ---
-
 KENNY = Player("1", "kenny")
 
 

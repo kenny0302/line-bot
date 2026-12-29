@@ -88,9 +88,6 @@ def room(tmp_path, llm):
     return room
 
 
-# --- 一輪 ---
-
-
 def test_voice_message_is_shown_as_heard_and_played_like_typing(room):
     asyncio.run(room.speak("早安"))
     assert room.shown() == ["<語音 早安>", "🎤 早安", "1上", "1下"]
@@ -273,9 +270,6 @@ def test_audio_format_follows_the_content_type(content_type, expected):
     assert audio_format(content_type) == expected
 
 
-# --- 轉文字的服務 ---
-
-
 def transcriber(reply):
     sent = []
 
@@ -318,9 +312,6 @@ def test_rate_limited_transcription_says_why():
     ears, _ = transcriber(httpx.Response(429, json={"error": "rate"}))
     with pytest.raises(ServiceError, match="免費次數"):
         ears.transcribe(OGG, "ogg")
-
-
-# --- 平台 ---
 
 
 def test_telegram_voice_is_downloaded_and_heard(tmp_path):
@@ -428,9 +419,6 @@ def test_discord_voice_message_is_heard(tmp_path):
 
     asyncio.run(run())
     assert dc.bot.ears.calls == [(OGG, "ogg")] and ch.log[0][3] == "🎤 早安" and len(ch.log) > 1
-
-
-# --- 設定 ---
 
 
 @pytest.fixture

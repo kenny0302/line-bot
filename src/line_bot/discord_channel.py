@@ -115,7 +115,6 @@ class DiscordChannel:
         async def on_message_delete(message: discord.Message):
             await self.session.said_deleted(message.channel, message)
 
-        # 斜線指令：對應到同名的文字指令
         for command in menu("discord"):
             tree.add_command(self._slash(command) if command.handler else self._slash_picture(command))
 
@@ -150,7 +149,7 @@ class DiscordChannel:
         return app_commands.Command(name=command.name, description=command.menu, callback=callback)
 
     async def _sync(self, guild: discord.Guild) -> None:
-        # 以伺服器為單位同步，指令立即生效（全域同步要等最多一小時）
+        # 以伺服器為單位同步：伺服器的指令立即更新
         try:
             self.tree.copy_global_to(guild=guild)
             await self.tree.sync(guild=guild)
@@ -164,8 +163,6 @@ class DiscordChannel:
         # 長度是傳送的那一端自己填的，大小才可靠
         await self.session.handle(channel, Voice(voice.duration, voice.size, voice.content_type, voice.read), player(user), said)
 
-    # --- Platform：給 ChannelSession 用 ---
-
     def chat_id(self, channel) -> str:
         return chat_id(channel)
 
@@ -174,7 +171,6 @@ class DiscordChannel:
         return getattr(channel, "guild", None) is None
 
     def permitted(self, channel, player: Player) -> bool:
-        # 有設定任一份名單時，只有名單內的使用者、或名單內伺服器裡的人能用；兩份都空表示不限制
         if not self.allowed_users and not self.allowed_guilds:
             return True
         guild = getattr(channel, "guild", None)
