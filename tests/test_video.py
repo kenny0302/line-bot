@@ -43,7 +43,7 @@ from media_support import (
 from support import KENNY, make_bot
 from test_session import Numbered, Screen
 
-from line_bot import avatars, dub, media, openrouter, screenplay
+from line_bot import avatars, dub, media, openrouter
 from line_bot import bot as bot_module
 from line_bot.app import build_studio
 from line_bot.bot import NO_STORY, TAIWAN, Kind
@@ -408,28 +408,6 @@ def test_room_is_remembered_through_a_film_of_close_ups(last):
     assert last.last.portraits == {} and [s.position for s in last.last.spots] == ["on the right"]
     drawn, _ = film_next(last)
     assert len(drawn) == 3 and drawn[0][1][-1] == picture and "shows the same place earlier" in drawn[0][0]
-
-
-# 畫風還固定的那一版寫的，一個字都不能改
-SAME_ROOM_THEN = (
-    "\nReference image 3 shows the same place earlier. Keep its room, furniture, light, camera and drawing style, "
-    "but not its people: draw only the people described above."
-)
-
-
-def test_half_made_film_from_before_the_new_style_is_not_bought_again(last, monkeypatch):
-    """同一個房間換了位置、拍好一段：定場圖要認得出來，不然會重畫，拍好的那段也重買。"""
-    moved = TALK_BOARD | {"same_place": True, "people": [spot(1, "on the left"), spot(2, "at the door")]}
-    then = Flaky(broken=2)
-    with monkeypatch.context() as before:
-        before.setattr(screenplay, "_style", lambda names: "")
-        with pytest.raises(MediaError, match="1/2 段"):
-            studio(then, Director(NEXT_SCRIPT, moved)).film(last.card, NEXT, last)
-    assert images(then)[0][0].endswith(SAME_ROOM_THEN)
-    # 重畫的話會是另一張圖
-    service = Service(images=drawn(jpg((640, 360), color="blue")))
-    studio(service, Director()).film(last.card, NEXT, last)
-    assert service.steps() == ["videos", "videos/j1", "videos/j1/content"]
 
 
 def test_same_room_is_kept_when_people_sit_elsewhere(last):

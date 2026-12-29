@@ -369,10 +369,6 @@ Suitable for all ages. No text, no speech bubbles, no subtitles."""
 # 接在定場圖的提示詞後面。上次的場景換了人或位置：房間照舊，人重畫
 SAME_ROOM = """
 Reference image {number} shows the same place earlier. Keep its room, furniture, light and camera, but not its people or its drawing style: draw only the people described above."""
-# 畫風還固定的那一版寫的分鏡要用原本的文字：定場圖照整段提示詞認，差一個字就會重畫，拍好的片段也要重新付費。
-# 半成品只留兩天，這一版部署滿兩天後可以刪掉
-SAME_ROOM_BEFORE = """
-Reference image {number} shows the same place earlier. Keep its room, furniture, light, camera and drawing style, but not its people: draw only the people described above."""
 # 每張開頭圖都照定場圖（或上一次有人走動後的畫面）改，人和東西才不會跳來跳去
 SAME_STAGE = """
 Reference image {number} is this same scene. Redraw it with the same camera, composition, room, furniture, objects, light and drawing style, and with everyone in the same spot and at the same size. Change only the expressions, gestures and hands, as described below."""
@@ -544,7 +540,7 @@ class Storyboard:
         """定場圖。earlier 表示附上同一個地方之前的圖：房間照它畫，人重畫。"""
         if not earlier:
             return self.opening
-        again = (SAME_ROOM if self.start.style else SAME_ROOM_BEFORE).format(number=len(self.opening.people) + 1)
+        again = SAME_ROOM.format(number=len(self.opening.people) + 1)
         return Scene(self.opening.prompt + again, self.opening.people, True)
 
 
